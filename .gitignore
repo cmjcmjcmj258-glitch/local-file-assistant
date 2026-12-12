@@ -1,0 +1,54 @@
+# SQLite & runtime state
+data/
+quarantine/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.lfa_tmp_*
+
+# Local AI model weights & binaries
+models/
+*.onnx
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+llama-server.exe
+
+# Python caches & test artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+.venv-*/
+venv/
+ENV/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.log
+logs/
+文件助手资料/
+
+# Internal workflow & audit docs
+AGENTS.md
+HANDOFF.md
+AUDIT_REPORT_*.md
+AUDIT_FIXES_*.md

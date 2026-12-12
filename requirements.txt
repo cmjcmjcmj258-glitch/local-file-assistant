@@ -1,0 +1,16 @@
+fastapi
+uvicorn
+watchdog
+xxhash
+pymupdf
+python-docx
+Pillow
+send2trash
+pywin32; sys_platform == "win32"
+pydantic
+pywebview
+pystray
+pynput
+psutil
+sqlite-vec
+numpy

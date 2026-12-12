@@ -1,0 +1,861 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FileVault · 本地文件助手</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Frameless Bar -->
+    <header class="topbar pywebview-drag-region">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-name">FileVault</span>
+        <span class="brand-sub">本地文件助手</span>
+        <span class="offline-pill" title="100% 本地离线运行，文件不上传云端">纯本地</span>
+      </div>
+
+      <nav class="nav-tabs" aria-label="主导航">
+        <button class="nav-tab active" data-view="search">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <circle cx="8.8" cy="8.8" r="5.3"></circle>
+            <path d="M13 13l3.8 3.8"></path>
+          </svg>
+          <span>找文件</span>
+        </button>
+        <button class="nav-tab" data-view="rules">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <path d="M3.5 5.5h5l1.5 2H16.5v8.5h-13z"></path>
+            <path d="M7.5 11.5h5M10 9.5l2 2-2 2"></path>
+          </svg>
+          <span>自动整理</span>
+        </button>
+        <button class="nav-tab" data-view="dedup">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <rect x="3.5" y="5.5" width="9" height="11" rx="1.6"></rect>
+            <path d="M7.5 5.5V4a1 1 0 0 1 1-1h7a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-1.5"></path>
+          </svg>
+          <span>重复文件</span>
+        </button>
+        <button class="nav-tab" data-view="history">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <path d="M4.5 9.5A5.8 5.8 0 1 1 6.2 14"></path>
+            <path d="M4.5 5.5v4h4"></path>
+            <path d="M10 7v3.3l2.2 1.3"></path>
+          </svg>
+          <span>撤销历史</span>
+        </button>
+        <button class="nav-tab" data-view="settings">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+            <circle cx="10" cy="10" r="2.6"></circle>
+            <path d="M10 3v2M10 15v2M3 10h2M15 10h2M5.1 5.1l1.4 1.4M13.5 13.5l1.4 1.4M14.9 5.1l-1.4 1.4M6.5 13.5l-1.4 1.4"></path>
+          </svg>
+          <span>设置</span>
+        </button>
+      </nav>
+
+      <div class="topbar-actions">
+        <button id="status-badge" class="status-badge" title="点击查看或管理要扫描的文件夹">
+          <span class="status-led"></span>
+          <span id="status-badge-text">未选目录</span>
+        </button>
+        <button id="help-btn" class="icon-btn" title="使用指南与快捷键" aria-label="使用指南">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7">
+            <circle cx="10" cy="10" r="7.2"></circle>
+            <path d="M7.9 7.8a2.2 2.2 0 0 1 4.2.7c0 1.4-2.1 1.7-2.1 3"></path>
+            <circle cx="10" cy="14.2" r="0.7" fill="currentColor" stroke="none"></circle>
+          </svg>
+        </button>
+        <button id="theme-toggle-btn" class="icon-btn" title="切换浅色/深色主题" aria-label="切换主题">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6">
+            <circle cx="10" cy="10" r="3.8"></circle>
+            <path d="M10 2.2v1.6M10 16.2v1.6M2.2 10h1.6M16.2 10h1.6M4.5 4.5l1.1 1.1M14.4 14.4l1.1 1.1M15.5 4.5l-1.1 1.1M5.6 14.4l-1.1 1.1"></path>
+          </svg>
+        </button>
+        <button id="minimize-window-btn" class="icon-btn desktop-only hidden" title="最小化窗口" aria-label="最小化窗口">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7">
+            <path d="M4.5 11.5h11"></path>
+          </svg>
+        </button>
+        <button id="maximize-window-btn" class="icon-btn desktop-only hidden" title="最大化 / 还原窗口" aria-label="最大化或还原窗口">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6">
+            <rect x="4.5" y="4.5" width="11" height="11" rx="1.5"></rect>
+          </svg>
+        </button>
+        <button id="hide-window-btn" class="icon-btn" title="最小化到系统托盘 (Esc)" aria-label="隐藏窗口">
+          <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7">
+            <path d="M5 5l10 10M15 5L5 15"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Slim Background Scan Progress Banner -->
+    <div id="scan-top-banner" class="scan-top-banner hidden" role="status" aria-live="polite">
+      <div class="scan-banner-main">
+        <span id="scan-banner-text" class="scan-banner-text">正在扫描文件…</span>
+        <span id="scan-banner-file" class="scan-banner-file"></span>
+      </div>
+      <div class="scan-banner-right">
+        <div class="scan-banner-track" aria-hidden="true">
+          <div id="scan-banner-fill" class="scan-banner-fill"></div>
+        </div>
+        <span id="scan-banner-pct" class="scan-banner-pct">0%</span>
+        <button id="scan-banner-detail-btn" class="mini-btn" type="button">查看详情</button>
+        <button id="scan-banner-cancel-btn" class="mini-btn scan-banner-cancel-btn" type="button">停止</button>
+      </div>
+    </div>
+
+    <!-- Main Workspace -->
+    <main class="main-area">
+      <!-- View 1: Command Search -->
+      <section id="view-search" class="view active">
+        <div class="search-bar-wrap">
+          <svg class="search-icon" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <circle cx="8.8" cy="8.8" r="5.6"></circle>
+            <path d="M13.1 13.1L17 17"></path>
+          </svg>
+          <input
+            id="search-input"
+            class="search-input"
+            type="text"
+            placeholder="搜索文件名、文档里的内容，或图片中的文字…"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <span id="search-kbd-hint" class="search-kbd-hint" aria-hidden="true"><kbd>Ctrl+K</kbd></span>
+          <button id="search-clear-btn" class="icon-btn search-clear-btn hidden" title="清空搜索内容" aria-label="清空搜索">
+            <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M5.5 5.5l9 9M14.5 5.5l-9 9"></path>
+            </svg>
+          </button>
+          <div class="mode-switch" role="group" aria-label="搜索模式">
+            <button id="mode-fast-btn" class="mode-btn active" data-mode="fast" title="按文件名和文档内容快速匹配">关键词</button>
+            <button id="mode-semantic-btn" class="mode-btn" data-mode="semantic" title="结合语义理解与以文搜图（需配置本地 AI 模型）">智能语义</button>
+          </div>
+        </div>
+
+        <div class="search-filter-bar">
+          <div class="cat-pills" role="group" aria-label="文件类型筛选">
+            <button class="cat-pill active" data-cat-ext="">全部</button>
+            <button class="cat-pill" data-cat-ext=".pdf,.docx,.doc,.rtf,.odt">文档</button>
+            <button class="cat-pill" data-cat-ext=".jpg,.jpeg,.png,.webp,.bmp,.gif,.tif,.tiff">图片</button>
+            <button class="cat-pill" data-cat-ext=".xlsx,.xls,.csv,.pptx,.ppt">表格/PPT</button>
+            <button class="cat-pill" data-cat-ext=".txt,.md,.json,.py,.js,.ts,.html,.css,.xml,.yaml,.yml,.log">文本/代码</button>
+            <button class="cat-pill" data-cat-ext=".zip,.rar,.7z,.tar,.gz,.exe,.msi">压缩/安装包</button>
+          </div>
+          <div class="search-filter-right">
+            <button id="search-tag-filter-pill" class="chip-btn active hidden" type="button" title="点击取消标签筛选"></button>
+            <select id="search-dir-filter" class="ext-select compact-select hidden" title="按文件夹范围筛选">
+              <option value="">全部文件夹</option>
+            </select>
+            <select id="search-sort-select" class="ext-select compact-select" title="结果排序方式">
+              <option value="relevance:desc">按相关度</option>
+              <option value="mtime:desc">最新修改优先</option>
+              <option value="mtime:asc">最早修改优先</option>
+              <option value="size:desc">文件最大优先</option>
+              <option value="size:asc">文件最小优先</option>
+              <option value="filename:asc">文件名 A-Z</option>
+            </select>
+            <span id="search-count-text" class="search-count-text"></span>
+            <button id="toggle-preview-btn" class="ghost-btn compact" title="打开或关闭右侧预览窗格 (Space / Alt+P)">预览窗格</button>
+          </div>
+        </div>
+
+        <div id="search-mode-banner" class="search-subbanner hidden"></div>
+
+        <div class="search-body">
+          <div id="search-list" class="search-list" tabindex="0" role="listbox" aria-label="搜索结果">
+            <div class="empty-state">正在读取本地索引…</div>
+          </div>
+
+          <aside id="preview-drawer" class="preview-drawer hidden" aria-label="文件快速预览">
+            <div class="preview-header">
+              <div class="preview-title-wrap">
+                <span id="preview-filename" class="preview-filename">未选择文件</span>
+                <span id="preview-relpath" class="preview-relpath"></span>
+              </div>
+              <div class="preview-head-actions">
+                <button id="preview-copy-path-btn" class="ghost-btn compact" title="复制完整文件路径">复制路径</button>
+                <button id="close-preview-btn" class="icon-btn" title="关闭预览 (Esc)" aria-label="关闭预览">
+                  <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7">
+                    <path d="M5 5l10 10M15 5L5 15"></path>
+                  </svg>
+                </button>
+              </div>
+            </div>
+            <div id="preview-content" class="preview-content"></div>
+            <div class="preview-footer">
+              <button id="preview-open-btn" class="primary-btn compact">打开文件</button>
+              <button id="preview-reveal-btn" class="ghost-btn compact">打开位置</button>
+              <button id="preview-ai-summarize-btn" class="ghost-btn compact" title="使用本地 AI 为该文件生成一句话摘要与标签">AI 摘要</button>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- View 2: Rules & Diff Preview -->
+      <section id="view-rules" class="view">
+        <div class="view-header">
+          <div>
+            <h2>自动整理文件</h2>
+            <p class="muted">先看整理预览再决定是否执行；每一步都会记录，随时可以一键撤销。</p>
+          </div>
+          <div class="btn-group">
+            <select id="rules-dir-filter" class="ext-select compact-select hidden" title="限制规则匹配的文件夹范围">
+              <option value="">全部已管文件夹</option>
+            </select>
+            <button id="add-rule-btn" class="ghost-btn">+ 自定义规则</button>
+            <button id="save-rules-btn" class="ghost-btn">保存规则</button>
+            <button id="toggle-json-btn" class="ghost-btn compact">高级：JSON</button>
+            <button id="dry-run-btn" class="primary-btn">预览整理效果</button>
+          </div>
+        </div>
+
+        <div class="steps-strip" aria-label="整理步骤">
+          <span class="step-pill"><span class="step-num">1</span> 选模板或添加规则</span>
+          <span class="step-arrow">&rarr;</span>
+          <span class="step-pill"><span class="step-num">2</span> 预览整理效果</span>
+          <span class="step-arrow">&rarr;</span>
+          <span class="step-pill"><span class="step-num">3</span> 确认执行（随时可撤销）</span>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-card-header">
+            <strong>常用整理模板（点一下即可加入）</strong>
+            <span class="muted">加入后会自动填好常用格式，你只需点“预览整理效果”即可核对</span>
+          </div>
+          <div class="template-grid">
+            <button class="template-card" data-preset="photos-ym">
+              <div class="template-title">照片按年月归类</div>
+              <div class="template-desc">把 jpg / png / webp 图片归档到「归档/年份/月份」</div>
+            </button>
+            <button class="template-card" data-preset="docs-year">
+              <div class="template-title">文档按年份归档</div>
+              <div class="template-desc">把 PDF / Word / 表格归档到「文档归档/年份」</div>
+            </button>
+            <button class="template-card" data-preset="old-installers">
+              <div class="template-title">清理 30 天前安装包</div>
+              <div class="template-desc">把 30 天前的 exe / msi / zip 移入安全隔离区</div>
+            </button>
+            <button class="template-card" data-preset="old-logs">
+              <div class="template-title">清理 90 天前日志/备份</div>
+              <div class="template-desc">把 90 天前的 log / bak / old 文件移入安全隔离区</div>
+            </button>
+          </div>
+        </div>
+
+        <div id="nl-rule-bar" class="panel-card nl-rule-bar">
+          <div class="panel-card-header">
+            <strong>用一句话描述规则（可选本地 AI）</strong>
+            <span id="nl-rule-hint" class="muted">输入想要怎么整理，自动生成规则并预览</span>
+          </div>
+          <div class="inline-form">
+            <input
+              id="nl-rule-input"
+              class="text-input"
+              type="text"
+              placeholder="例如：把超过 30 天的安装包移入隔离区，或把 PDF 按年份归档…"
+            />
+            <button id="nl-rule-generate-btn" class="ghost-btn">生成规则并预览</button>
+          </div>
+          <div id="nl-rule-examples" class="example-chips">
+            <span class="muted">试试：</span>
+            <button class="chip-btn" data-nl-example="把超过 30 天的安装包移入隔离区">超过 30 天安装包进隔离区</button>
+            <button class="chip-btn" data-nl-example="把所有 PDF 文件按年份归档到 PDF归档 目录">PDF 按年份归档</button>
+            <button class="chip-btn" data-nl-example="把超过 60 天的截图 png 归档到 历史截图 目录">60 天前 PNG 归档</button>
+          </div>
+        </div>
+
+        <div id="rules-visual-panel" class="rules-list"></div>
+        <div id="rules-json-panel" class="hidden">
+          <textarea id="rules-json-editor" class="code-textarea" spellcheck="false"></textarea>
+        </div>
+
+        <div id="rule-plan-progress-card" class="panel-card inline-progress-card hidden" role="status" aria-live="polite">
+          <div class="inline-progress-head">
+            <span id="rule-plan-progress-label" class="scan-progress-label">正在匹配文件规则…</span>
+            <span id="rule-plan-progress-pct" class="scan-progress-percent">0%</span>
+          </div>
+          <div class="scan-progress-track" aria-hidden="true">
+            <div id="rule-plan-progress-fill" class="scan-progress-fill indeterminate"></div>
+          </div>
+          <div class="inline-progress-sub">
+            <span id="rule-plan-progress-file" class="inline-progress-file">准备中…</span>
+            <span id="rule-plan-progress-meta" class="muted">已用 0 秒</span>
+          </div>
+        </div>
+
+        <div id="plan-preview-panel" class="panel-card hidden">
+          <div class="panel-card-header">
+            <div>
+              <strong>整理效果预览</strong>
+              <span id="plan-summary-text" class="muted"></span>
+            </div>
+            <div class="btn-group">
+              <button id="plan-select-all-btn" class="ghost-btn compact">全选</button>
+              <button id="plan-unselect-all-btn" class="ghost-btn compact">取消全选</button>
+              <button id="execute-plan-btn" class="primary-btn compact" disabled>确认整理选中项</button>
+            </div>
+          </div>
+          <div id="plan-summary-badges" class="summary-badges hidden" role="group" aria-label="按分类筛选整理结果"></div>
+          <div id="plan-warnings-banner" class="notice-banner hidden"></div>
+          <div id="plan-progress-bar" class="notice-banner hidden"></div>
+          <div id="plan-table-scroll" class="table-scroll">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th style="width: 38px;"></th>
+                  <th style="width: 96px;">操作</th>
+                  <th>原位置 &rarr; 整理后位置</th>
+                  <th style="width: 130px;">检查结果</th>
+                </tr>
+              </thead>
+              <tbody id="plan-diff-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Deduplication -->
+      <section id="view-dedup" class="view">
+        <div class="view-header">
+          <div>
+            <h2>查找重复文件</h2>
+            <p class="muted">按内容比对，每组至少保留一份。默认移入隔离区，清空隔离区前可撤销。</p>
+          </div>
+          <div class="btn-group">
+            <select id="dedup-delete-mode" class="ext-select" title="选择重复文件的清理方式">
+              <option value="quarantine">移入安全隔离区（推荐，可随时撤销）</option>
+              <option value="trash">移入系统回收站</option>
+            </select>
+            <button id="run-dedup-btn" class="primary-btn">开始查找重复文件</button>
+          </div>
+        </div>
+
+        <div class="toolbar-row">
+          <div class="btn-group">
+            <span id="dedup-stats-text" class="muted">点击右上角“开始查找重复文件”即可扫描重复项</span>
+            <select id="dedup-dir-filter" class="ext-select compact-select hidden" title="仅在指定文件夹内查找">
+              <option value="">全部文件夹</option>
+            </select>
+            <select id="dedup-min-size" class="ext-select compact-select" title="最小文件体积过滤">
+              <option value="1">全部非空文件</option>
+              <option value="102400">大于 100 KB</option>
+              <option value="1048576">大于 1 MB</option>
+              <option value="10485760">大于 10 MB</option>
+            </select>
+            <label class="inline-check"><input id="dedup-include-empty" type="checkbox" /> 含 0 字节空文件</label>
+          </div>
+          <div class="btn-group">
+            <button id="dedup-keep-newest-btn" class="ghost-btn compact" title="每组自动保留修改时间最新的那一份，勾选其余副本">保留最新</button>
+            <button id="dedup-keep-oldest-btn" class="ghost-btn compact" title="每组自动保留最早的那一份，勾选其余副本">保留最早</button>
+            <button id="dedup-keep-shortest-btn" class="ghost-btn compact" title="每组保留路径最短的那一份，勾选其余副本">保留最短路径</button>
+            <button id="dedup-clear-sel-btn" class="ghost-btn compact">清空勾选</button>
+            <button id="dedup-execute-btn" class="danger-btn compact" disabled>安全清理选中项</button>
+          </div>
+        </div>
+
+        <div id="dedup-warnings" class="notice-banner warn hidden" role="status"></div>
+        <div id="dedup-progress-card" class="panel-card inline-progress-card hidden" role="status" aria-live="polite">
+          <div class="inline-progress-head">
+            <div class="scan-modal-title-wrap">
+              <strong id="dedup-progress-title">正在查找重复文件</strong>
+              <span id="dedup-phase-pill" class="pill">分组中</span>
+            </div>
+            <div class="btn-group">
+              <span id="dedup-progress-percent" class="scan-progress-percent">0%</span>
+              <button id="dedup-cancel-btn" class="danger-btn compact" type="button">停止查找</button>
+            </div>
+          </div>
+          <div id="dedup-progress-track" class="scan-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div id="dedup-progress-fill" class="scan-progress-fill indeterminate"></div>
+          </div>
+          <div class="inline-progress-sub">
+            <span id="dedup-current-file" class="inline-progress-file">准备比对文件大小与内容指纹…</span>
+            <span id="dedup-progress-meta" class="muted">已用 0 秒</span>
+          </div>
+          <div class="scan-stats-grid">
+            <div class="scan-stat-card">
+              <span class="scan-stat-label">大小碰撞候选</span>
+              <strong id="dedup-stat-candidates" class="scan-stat-value">0</strong>
+            </div>
+            <div class="scan-stat-card">
+              <span class="scan-stat-label">抽样指纹</span>
+              <strong id="dedup-stat-qhash" class="scan-stat-value">0</strong>
+            </div>
+            <div class="scan-stat-card">
+              <span class="scan-stat-label">全文校验</span>
+              <strong id="dedup-stat-fhash" class="scan-stat-value accent">0</strong>
+            </div>
+            <div class="scan-stat-card">
+              <span class="scan-stat-label">已读取校验量</span>
+              <strong id="dedup-stat-bytes" class="scan-stat-value">0 B</strong>
+            </div>
+          </div>
+        </div>
+
+        <div id="dedup-result-banner" class="notice-banner hidden"></div>
+        <div id="dedup-groups-list" class="dedup-groups"></div>
+      </section>
+
+      <!-- View 4: Transaction History & Rollback -->
+      <section id="view-history" class="view">
+        <div class="view-header">
+          <div>
+            <h2>操作记录与一键撤销</h2>
+            <p class="muted">每次整理或清理重复文件都会保留完整记录；如果后悔了，点“一键撤销”就能把文件放回原位。</p>
+          </div>
+          <div class="btn-group">
+            <select id="rollback-conflict-policy" class="ext-select compact-select" title="撤销时如果原位置已被新文件占用">
+              <option value="skip">冲突时跳过（保护现有文件）</option>
+              <option value="rename_restored">冲突时自动改名还原</option>
+            </select>
+            <button id="refresh-history-btn" class="ghost-btn">刷新记录</button>
+          </div>
+        </div>
+
+        <div id="quarantine-card" class="panel-card">
+          <div class="panel-card-header">
+            <div>
+              <strong>安全隔离区空间管理</strong>
+              <span id="quarantine-summary-text" class="muted">正在统计隔离区占用空间…</span>
+            </div>
+            <div class="btn-group">
+              <button id="open-quarantine-btn" class="ghost-btn compact">打开隔离目录</button>
+              <button id="purge-quarantine-btn" class="danger-btn compact" disabled>移至回收站释放空间</button>
+            </div>
+          </div>
+          <div id="quarantine-batches-list" class="quarantine-batches hidden"></div>
+        </div>
+
+        <div id="history-banner" class="notice-banner hidden"></div>
+        <div id="history-list" class="history-list"></div>
+      </section>
+
+      <!-- View 5: Settings -->
+      <section id="view-settings" class="view">
+        <div class="view-header">
+          <div>
+            <h2>设置与文件夹管理</h2>
+            <p class="muted">选择要搜索和整理的文件夹即可使用，所有数据均保存在你的电脑本地。</p>
+          </div>
+          <div class="btn-group">
+            <button id="scan-now-btn" class="primary-btn">立即扫描所有文件夹</button>
+            <button id="toggle-watcher-btn" class="ghost-btn">自动监听：开启中</button>
+          </div>
+        </div>
+
+        <div class="settings-grid">
+          <!-- Primary Card 1: Watch Directories -->
+          <div class="panel-card full-span">
+            <div class="panel-card-header">
+              <div>
+                <strong>要管理的文件夹</strong>
+                <span id="settings-index-summary" class="muted"></span>
+              </div>
+              <button id="pick-folder-btn" class="primary-btn compact">+ 选择文件夹</button>
+            </div>
+
+            <div class="common-dirs-section">
+              <span class="muted">快速添加常用位置：</span>
+              <div id="common-dirs-bar" class="common-dirs-bar"></div>
+            </div>
+
+            <div class="inline-form">
+              <input id="new-watch-dir-input" class="text-input" type="text" placeholder="或手动粘贴文件夹路径，例如 D:\Documents" />
+              <button id="add-watch-dir-btn" class="ghost-btn">添加并扫描</button>
+            </div>
+
+            <p id="install-exclusion" class="muted"></p>
+            <ul id="watch-dirs-list" class="chip-list"></ul>
+          </div>
+
+          <!-- Primary Card 1b: Authorized External Archive Directories -->
+          <div class="panel-card full-span">
+            <div class="panel-card-header">
+              <div>
+                <strong>允许归档到的外部目录（可选）</strong>
+                <span class="muted">自动整理时如果需要将文件归档到监听目录之外的位置，请在此添加授权目录</span>
+              </div>
+              <button id="pick-archive-dir-btn" class="ghost-btn compact">+ 选择外部目录</button>
+            </div>
+            <div class="inline-form">
+              <input id="new-archive-dir-input" class="text-input" type="text" placeholder="例如 E:\Archive" />
+              <button id="add-archive-dir-btn" class="ghost-btn">添加外部归档目录</button>
+            </div>
+            <ul id="archive-dirs-list" class="chip-list"></ul>
+          </div>
+
+          <!-- Primary Card 2: Theme -->
+          <div class="panel-card">
+            <div class="panel-card-header"><strong>外观主题</strong></div>
+            <p class="muted" style="margin-top:-4px;">选择你看着最舒服的界面风格，点击立即生效</p>
+            <div class="theme-choice-group">
+              <button class="theme-choice-btn" data-theme-choice="light">
+                <span class="theme-swatch theme-swatch-light" aria-hidden="true"></span>
+                <span>浅色明亮</span>
+              </button>
+              <button class="theme-choice-btn" data-theme-choice="dark">
+                <span class="theme-swatch theme-swatch-dark" aria-hidden="true"></span>
+                <span>深色护眼</span>
+              </button>
+            </div>
+            <select id="setting-theme" class="hidden" aria-hidden="true">
+              <option value="light">light</option>
+              <option value="dark">dark</option>
+            </select>
+          </div>
+
+          <!-- Primary Card 3: Hotkey -->
+          <div class="panel-card">
+            <div class="panel-card-header"><strong>快捷呼出按键</strong></div>
+            <p class="muted" style="margin-top:-4px;">在任意界面按下快捷键即可快速呼出或隐藏窗口</p>
+            <div class="inline-form">
+              <input id="setting-hotkey" class="text-input" type="text" placeholder="Alt+Space" />
+              <button id="save-hotkey-btn" class="ghost-btn">保存快捷键</button>
+            </div>
+            <div class="example-chips">
+              <span class="muted">常用推荐：</span>
+              <button class="chip-btn" data-hotkey-preset="Alt+Space">Alt+Space</button>
+              <button class="chip-btn" data-hotkey-preset="Ctrl+Shift+F">Ctrl+Shift+F</button>
+              <button class="chip-btn" data-hotkey-preset="Alt+F">Alt+F</button>
+            </div>
+          </div>
+
+          <!-- Collapsible Advanced Settings -->
+          <details id="advanced-settings-details" class="panel-card full-span advanced-details">
+            <summary class="advanced-summary">
+              <div>
+                <strong>高级设置与离线 AI 模型</strong>
+                <span class="muted">可选扩展能力，不配置模型也能正常搜索、查重和整理文件</span>
+              </div>
+              <span id="advanced-ai-badge" class="pill">未配置 AI 模型</span>
+            </summary>
+
+            <div class="advanced-body">
+              <div class="panel-card-header">
+                <span class="muted">忽略规则、后台资源控制与本地 ONNX / GGUF 模型路径</span>
+                <div class="btn-group">
+                  <button id="enqueue-ai-btn" class="ghost-btn compact">补充 AI 索引队列</button>
+                  <button id="unload-ai-settings-btn" class="ghost-btn compact">立即释放内存与显存</button>
+                  <button id="save-settings-btn" class="primary-btn compact">保存高级设置</button>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <label for="setting-ignore-dirs">跳过不扫描的文件夹名称（逗号分隔）</label>
+                <input id="setting-ignore-dirs" class="text-input" type="text" />
+              </div>
+
+              <div class="rule-grid">
+                <div class="rule-field">
+                  <label>后台调度 CPU 阈值 (%)</label>
+                  <input id="setting-cpu-threshold" class="text-input" type="number" min="10" max="95" />
+                </div>
+                <div class="rule-field">
+                  <label>LLM 空闲强杀超时 (秒)</label>
+                  <input id="setting-llm-timeout" class="text-input" type="number" min="10" max="3600" />
+                </div>
+                <div class="rule-field">
+                  <label>ONNX 空闲卸载超时 (秒)</label>
+                  <input id="setting-embed-timeout" class="text-input" type="number" min="10" max="3600" />
+                </div>
+                <div class="rule-field">
+                  <label>单文件正文解析上限 (MB)</label>
+                  <input id="setting-max-parse-mb" class="text-input" type="number" min="1" max="200" />
+                </div>
+
+                <div class="rule-field" style="justify-content:flex-end;">
+                  <label class="inline-check"><input id="setting-dnd" type="checkbox" /> 勿扰模式（暂停后台 OCR/向量）</label>
+                </div>
+                <div class="rule-field" style="justify-content:flex-end;">
+                  <label class="inline-check"><input id="setting-ocr-enabled" type="checkbox" /> 启用离线 OCR（图片/扫描 PDF）</label>
+                </div>
+                <div class="rule-field" style="justify-content:flex-end;">
+                  <label class="inline-check"><input id="setting-scheduler-enabled" type="checkbox" /> 启用后台低优先级 AI 调度器</label>
+                </div>
+                <div class="rule-field">
+                  <label>LLM 推理端口 (127.0.0.1)</label>
+                  <input id="setting-llm-port" class="text-input" type="number" min="1024" max="65535" />
+                </div>
+
+                <div class="rule-field">
+                  <label>OCR 检测模型 (.onnx)</label>
+                  <input id="setting-ocr-det-model" class="text-input" type="text" placeholder="models/ocr/ch_PP-OCRv4_det_infer.onnx" />
+                </div>
+                <div class="rule-field">
+                  <label>OCR 识别模型 (.onnx)</label>
+                  <input id="setting-ocr-rec-model" class="text-input" type="text" placeholder="models/ocr/ch_PP-OCRv4_rec_infer.onnx" />
+                </div>
+                <div class="rule-field" style="grid-column: span 2;">
+                  <label>OCR 方向分类模型 (.onnx)</label>
+                  <input id="setting-ocr-cls-model" class="text-input" type="text" placeholder="models/ocr/ch_ppocr_mobile_v2.0_cls_infer.onnx" />
+                </div>
+
+                <div class="rule-field" style="grid-column: span 2;">
+                  <label>文本 Embedding ONNX 模型路径</label>
+                  <input id="setting-text-embed-model" class="text-input" type="text" placeholder="models/bge-small-zh/model.onnx" />
+                </div>
+                <div class="rule-field" style="grid-column: span 2;">
+                  <label>文本 Tokenizer JSON 路径</label>
+                  <input id="setting-text-embed-tok" class="text-input" type="text" placeholder="models/bge-small-zh/tokenizer.json" />
+                </div>
+
+                <div class="rule-field">
+                  <label>CLIP 文本 ONNX 路径</label>
+                  <input id="setting-clip-text-model" class="text-input" type="text" placeholder="models/clip/text.onnx" />
+                </div>
+                <div class="rule-field">
+                  <label>CLIP 图像 ONNX 路径</label>
+                  <input id="setting-clip-image-model" class="text-input" type="text" placeholder="models/clip/image.onnx" />
+                </div>
+                <div class="rule-field" style="grid-column: span 2;">
+                  <label>CLIP Tokenizer JSON 路径</label>
+                  <input id="setting-clip-tok" class="text-input" type="text" placeholder="models/clip/tokenizer.json" />
+                </div>
+
+                <div class="rule-field" style="grid-column: span 2;">
+                  <label>llama-server 可执行文件路径</label>
+                  <input id="setting-llama-bin" class="text-input" type="text" readonly placeholder="在本地 data/config.json 中设置后重启" />
+                </div>
+                <div class="rule-field" style="grid-column: span 2;">
+                  <label>4-bit GGUF 模型路径</label>
+                  <input id="setting-llm-model" class="text-input" type="text" placeholder="models/llm/qwen2.5-3b-instruct-q4_k_m.gguf" />
+                </div>
+
+                <div class="rule-field">
+                  <label>LLM GPU 卸载层数 (-ngl)</label>
+                  <input id="setting-llm-gpu-layers" class="text-input" type="number" min="0" max="999" />
+                </div>
+                <div class="rule-field">
+                  <label>LLM 上下文窗口大小</label>
+                  <input id="setting-llm-ctx-size" class="text-input" type="number" min="512" max="32768" />
+                </div>
+              </div>
+
+              <div class="panel-card-header" style="margin-top:4px;">
+                <strong>本地索引与模块运行状态</strong>
+                <button id="settings-open-ai-modal-btn" class="ghost-btn compact" type="button">查看 AI 队列详情</button>
+              </div>
+              <div id="settings-ai-progress-box" class="inline-progress-card compact-ai-box hidden">
+                <div class="inline-progress-head">
+                  <span id="settings-ai-progress-label" class="scan-progress-label">后台 AI 索引队列</span>
+                  <span id="settings-ai-progress-pct" class="scan-progress-percent">100%</span>
+                </div>
+                <div class="scan-progress-track" aria-hidden="true">
+                  <div id="settings-ai-progress-fill" class="scan-progress-fill"></div>
+                </div>
+                <div id="settings-ai-progress-sub" class="muted">暂无待处理任务</div>
+              </div>
+              <div id="settings-status-grid" class="kv-grid"></div>
+            </div>
+          </details>
+        </div>
+      </section>
+    </main>
+
+    <!-- Bottom Status Bar -->
+    <footer class="statusbar">
+      <div class="statusbar-right-group">
+        <div id="ai-controls-wrap" class="ai-controls-wrap hidden">
+          <span id="ai-status-pills" class="ai-status-pills"></span>
+          <button id="dnd-toggle-btn" class="mini-btn" title="切换勿扰模式（暂停后台 OCR/向量）">勿扰: 关</button>
+          <button id="unload-ai-btn" class="mini-btn" title="立即卸载 ONNX 模型并释放 LLM 显存">释放显存</button>
+        </div>
+        <span id="statusbar-right" class="statusbar-right">准备就绪</span>
+        <button id="quick-scan-mini-btn" class="mini-btn" title="重新扫描所有已添加文件夹中的新变化">刷新索引</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Reusable Confirmation Modal -->
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="confirm-modal-title">确认操作</h3>
+        <button id="confirm-modal-close" class="icon-btn" aria-label="关闭弹窗">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7">
+            <path d="M5 5l10 10M15 5L5 15"></path>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-modal-message" class="modal-message"></p>
+        <p id="confirm-modal-note" class="modal-note hidden"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="confirm-modal-cancel" class="ghost-btn">再想想</button>
+        <button id="confirm-modal-ok" class="primary-btn">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Quick Help Modal -->
+  <div id="help-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="help-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h3 id="help-modal-title">30 秒上手指南</h3>
+        <button id="help-modal-close" class="icon-btn" aria-label="关闭指南">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7">
+            <path d="M5 5l10 10M15 5L5 15"></path>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body help-body">
+        <div class="help-item">
+          <strong>1. 先添加要管的文件夹</strong>
+          <p class="muted">在首页欢迎卡或“设置”里点击“桌面”“文档”“下载”或“选择文件夹”，系统会自动建立索引，无需等待即可搜索。</p>
+        </div>
+        <div class="help-item">
+          <strong>2. 一秒找文件与内容</strong>
+          <p class="muted">输入文件名或文档里的关键词即可找到文件，点上方“文档 / 图片 / 表格”快速过滤。双击或按 Enter 直接打开文件。</p>
+        </div>
+        <div class="help-item">
+          <strong>3. 放心整理与重复清理</strong>
+          <p class="muted">自动整理会先显示“整理效果预览”，重复清理每组至少保留 1 份，默认放入隔离区；任何整理都能在“撤销历史”里一键放回原位。</p>
+        </div>
+        <div class="help-item">
+          <strong>常用快捷键</strong>
+          <div class="help-shortcuts">
+            <span><kbd>Alt+Space</kbd> 随时呼出或隐藏</span>
+            <span><kbd>Ctrl+K</kbd> 聚焦搜索框</span>
+            <span><kbd>&uarr;&darr;</kbd> 上下选文件</span>
+            <span><kbd>Space</kbd> / <kbd>Alt+P</kbd> 快速预览</span>
+            <span><kbd>Enter</kbd> 打开文件</span>
+            <span><kbd>Ctrl+Enter</kbd> 打开所在文件夹</span>
+            <span><kbd>Esc</kbd> 关闭预览或隐藏到托盘</span>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button id="help-modal-ok" class="primary-btn">我知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Scan Progress Modal -->
+  <div id="scan-progress-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="scan-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div class="scan-modal-title-wrap">
+          <h3 id="scan-modal-title">正在扫描文件索引</h3>
+          <span id="scan-phase-pill" class="pill">准备中</span>
+        </div>
+        <button id="scan-modal-close" class="icon-btn" title="最小化到后台继续扫描 (Esc)" aria-label="关闭扫描进度窗口">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7">
+            <path d="M5 5l10 10M15 5L5 15"></path>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body scan-modal-body">
+        <div class="scan-progress-head">
+          <span id="scan-progress-label" class="scan-progress-label">正在准备扫描任务…</span>
+          <span id="scan-progress-percent" class="scan-progress-percent">0%</span>
+        </div>
+        <div id="scan-progress-track" class="scan-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+          <div id="scan-progress-fill" class="scan-progress-fill indeterminate"></div>
+        </div>
+        <div id="scan-progress-meta" class="scan-progress-meta">已用 0 秒</div>
+
+        <div class="scan-current-box">
+          <div class="scan-current-label">当前扫描位置</div>
+          <div id="scan-current-name" class="scan-current-name">等待开始…</div>
+          <div id="scan-current-dir" class="scan-current-dir"></div>
+        </div>
+
+        <div class="scan-stats-grid">
+          <div class="scan-stat-card">
+            <span class="scan-stat-label">已检查</span>
+            <strong id="scan-stat-scanned" class="scan-stat-value">0</strong>
+          </div>
+          <div class="scan-stat-card">
+            <span class="scan-stat-label">新收录 / 更新</span>
+            <strong id="scan-stat-indexed" class="scan-stat-value accent">0</strong>
+          </div>
+          <div class="scan-stat-card">
+            <span class="scan-stat-label">未变更跳过</span>
+            <strong id="scan-stat-unchanged" class="scan-stat-value">0</strong>
+          </div>
+          <div class="scan-stat-card">
+            <span class="scan-stat-label">占用 / 异常</span>
+            <strong id="scan-stat-issues" class="scan-stat-value">0</strong>
+          </div>
+        </div>
+
+        <p id="scan-modal-note" class="modal-note hidden"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="scan-modal-bg-btn" class="ghost-btn">后台继续</button>
+        <button id="scan-modal-cancel-btn" class="danger-btn">停止扫描</button>
+        <button id="scan-modal-done-btn" class="primary-btn hidden">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- AI Queue Progress Modal -->
+  <div id="ai-progress-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ai-modal-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <div class="scan-modal-title-wrap">
+          <h3 id="ai-modal-title">AI 后台索引队列</h3>
+          <span id="ai-modal-state-pill" class="pill">空闲</span>
+        </div>
+        <button id="ai-modal-close" class="icon-btn" title="关闭 (Esc)" aria-label="关闭 AI 队列窗口">
+          <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7">
+            <path d="M5 5l10 10M15 5L5 15"></path>
+          </svg>
+        </button>
+      </div>
+      <div class="modal-body scan-modal-body">
+        <div class="scan-progress-head">
+          <span id="ai-progress-label" class="scan-progress-label">暂无待处理的 AI 任务</span>
+          <span id="ai-progress-percent" class="scan-progress-percent">100%</span>
+        </div>
+        <div id="ai-progress-track" class="scan-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="100">
+          <div id="ai-progress-fill" class="scan-progress-fill is-done" style="width: 100%;"></div>
+        </div>
+        <div id="ai-progress-meta" class="scan-progress-meta">CPU 0% / 阈值 60%</div>
+
+        <div class="scan-current-box">
+          <div id="ai-current-task-type" class="scan-current-label">当前任务</div>
+          <div id="ai-current-task-name" class="scan-current-name">空闲待命</div>
+          <div id="ai-current-task-path" class="scan-current-dir"></div>
+        </div>
+
+        <div class="scan-stats-grid">
+          <div class="scan-stat-card">
+            <span class="scan-stat-label">排队待处理</span>
+            <strong id="ai-stat-pending" class="scan-stat-value accent">0</strong>
+          </div>
+          <div class="scan-stat-card">
+            <span class="scan-stat-label">已完成</span>
+            <strong id="ai-stat-completed" class="scan-stat-value">0</strong>
+          </div>
+          <div class="scan-stat-card">
+            <span class="scan-stat-label">已跳过</span>
+            <strong id="ai-stat-skipped" class="scan-stat-value">0</strong>
+          </div>
+          <div class="scan-stat-card">
+            <span class="scan-stat-label">失败</span>
+            <strong id="ai-stat-failed" class="scan-stat-value">0</strong>
+          </div>
+        </div>
+
+        <p id="ai-modal-note" class="modal-note hidden"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="ai-modal-dnd-btn" class="ghost-btn">勿扰: 关</button>
+        <button id="ai-modal-enqueue-btn" class="ghost-btn">补充 AI 队列</button>
+        <button id="ai-modal-unload-btn" class="ghost-btn">释放显存</button>
+        <button id="ai-modal-done-btn" class="primary-btn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

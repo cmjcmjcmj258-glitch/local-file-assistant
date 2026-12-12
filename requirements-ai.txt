@@ -1,0 +1,7 @@
+# Optional offline ONNX AI packages (for OCR and local embedding inference).
+# Note: onnxruntime currently publishes prebuilt Windows wheels for Python 3.11-3.14.
+# On Python 3.15 without these packages installed, the assistant gracefully degrades
+# and keeps all indexing, search, rules, dedup, rollback, and LLM features working.
+onnxruntime
+rapidocr-onnxruntime
+tokenizers
