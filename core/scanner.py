@@ -7,12 +7,13 @@ import stat
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterator, Literal
 
 from pydantic import BaseModel
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
 
+from core import usn
 from core.config import AppConfig
 from core.db import Database
 from core.parsers import DOCUMENT_EXTENSIONS, parse_file
@@ -24,6 +25,8 @@ logger = logging.getLogger(__name__)
 class ScanStats(BaseModel):
     """Summary counters produced by a scan run."""
 
+    journal_roots: int = 0
+    full_roots: int = 0
     scanned: int = 0
     indexed: int = 0
     skipped_unchanged: int = 0
@@ -51,6 +54,8 @@ class ScanProgress(BaseModel):
         "error",
     ] = "idle"
     source: str = "manual"
+    journal_roots: int = 0
+    full_roots: int = 0
     roots_total: int = 0
     roots_completed: int = 0
     current_root: str = ""
@@ -260,6 +265,9 @@ class FileScanner:
 
                 # Phase 1: discover candidate files across roots so Phase 2 has an accurate denominator.
                 discovered_roots: list[tuple[str, list[str], set[str], bool]] = []
+                checkpoints = {}
+                deltas = set()
+                local_reconcile = {}
                 for root in valid_roots:
                     if self._cancel_event.is_set():
                         break
@@ -268,7 +276,44 @@ class FileScanner:
                         self._progress.current_root = root
                         self._progress.current_path = root
                     seen_keys: set[str] = set()
-                    candidate_files, complete = self._discover_dir(root, seen_keys, stats, started)
+                    checkpoint, candidates, reason = (None, None, "partial")
+                    if paths is None:
+                        checkpoint, candidates, reason = usn.prepare(
+                            self.db, self.config, root, source == "startup", self._cancel_event.is_set,
+                        )
+                        checkpoints[root] = checkpoint
+                    if self._cancel_event.is_set():
+                        break
+                    if source == "startup":
+                        logger.info("Startup scan %s: %s", root, reason)
+                    if candidates is not None:
+                        candidate_files, complete = candidates, False
+                        deltas.add(root)
+                        stats.journal_roots += 1
+                        with self._state_lock:
+                            self._progress.journal_roots += 1
+                            self._progress.discovered_files += len(candidates)
+                        for directory, exists in checkpoint.pop("subtrees", {}).items():
+                            if self._cancel_event.is_set():
+                                break
+                            local_seen = set()
+                            if exists:
+                                files, ok = self._discover_dir(directory, local_seen, stats, started, checkpoint)
+                                candidate_files.extend(files)
+                                if not ok:
+                                    # Do not prune an unreadable subtree or persist an incomplete map.
+                                    checkpoints[root] = None
+                                    continue
+                            local_reconcile.setdefault(root, []).append((directory, local_seen))
+                    else:
+                        stats.full_roots += 1
+                        with self._state_lock:
+                            self._progress.full_roots += 1
+                        candidate_files, complete = self._discover_dir(
+                            root, seen_keys, stats, started, checkpoint,
+                        )
+                        if not complete and root in checkpoints:
+                            checkpoints[root] = None
                     discovered_roots.append((root, candidate_files, seen_keys, complete))
 
                 # External archives are not discovery roots. Only revisit known files.
@@ -306,13 +351,23 @@ class FileScanner:
                             self._progress.phase = "indexing"
                             self._progress.current_root = root
 
-                        for entry_path in candidate_files:
+                        retry = []
+                        candidates = (((path, None) for path in candidate_files) if root in deltas
+                                      else self._scan_candidates(candidate_files))
+                        for entry_path, existing in candidates:
                             if self._cancel_event.is_set():
                                 break
                             with self._state_lock:
                                 self._progress.current_path = entry_path
                             stats.scanned += 1
-                            outcome = self._process_file(entry_path)
+                            if root in deltas:
+                                outcome = self._scan_single_file(entry_path)
+                            elif existing and self._still_unchanged(entry_path, existing):
+                                outcome = "unchanged"
+                            else:
+                                outcome = self._process_file(entry_path)
+                            if outcome in ("locked", "error", "changed", "ignored"):
+                                retry.append(entry_path)
                             if outcome == "unchanged":
                                 stats.skipped_unchanged += 1
                             elif outcome == "locked":
@@ -348,6 +403,16 @@ class FileScanner:
                                 self._progress.phase = "reconciling"
                                 self._progress.current_path = root
                             stats.removed += self.db.delete_files_not_in(root, seen_keys)
+                        # Only fully enumerated subtrees have a complete seen-set.
+                        for directory, local_seen in local_reconcile.get(root, ()):
+                            if self._cancel_event.is_set():
+                                break
+                            stats.removed += self.db.delete_files_not_in(directory, local_seen)
+                        if root in checkpoints and not self._cancel_event.is_set():
+                            checkpoint = checkpoints[root]
+                            if checkpoint:
+                                checkpoint["retry"] = retry
+                            usn.commit(self.db, self.config, root, checkpoint)
                         with self._state_lock:
                             self._progress.roots_completed += 1
                             self._progress.removed = stats.removed
@@ -397,6 +462,7 @@ class FileScanner:
         seen_keys: set[str],
         stats: ScanStats,
         started: float,
+        checkpoint: dict | None = None,
     ) -> tuple[list[str], bool]:
         stack = [root]
         visited = set()
@@ -410,6 +476,8 @@ class FileScanner:
             try:
                 directory = to_os_path(checked_path(curr_dir))
                 st = os.stat(directory)
+                if checkpoint is not None:
+                    checkpoint["dirs"][str(st.st_ino)] = curr_dir
                 if st.st_ino:
                     identity = (st.st_dev, st.st_ino)
                     if identity in visited:
@@ -463,6 +531,57 @@ class FileScanner:
                     self._progress.current_path = entry_path
                     self._progress.elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
         return candidate_files, complete
+
+    def _scan_candidates(self, paths: list[str]) -> Iterator[tuple[str, dict[str, Any] | None]]:
+        # Snapshots may only skip work. Any parsing, move or write goes through
+        # _process_file with fresh authorization and a current database lookup.
+        cfg = self.config
+
+        def scope_key():
+            return (tuple(cfg.watch_dirs), tuple(cfg.archive_dirs), cfg.data_dir,
+                    cfg.db_path, cfg.models_dir, cfg.quarantine_dir)
+
+        for start in range(0, len(paths), 256):
+            if self._cancel_event.is_set():
+                return
+            batch = paths[start:start + 256]
+            rows = self.db.scan_metadata(batch)
+            key = scope_key()
+            try:
+                roots = cfg.authorized_roots(archive=True)
+                excluded = cfg.excluded_roots()
+            except (OSError, ValueError):
+                roots, excluded = [], []
+            for path in batch:
+                row = rows.get(path)
+                if row and (key != scope_key() or not any(is_subpath(path, r) for r in roots)
+                            or any(is_subpath(path, r) for r in excluded)
+                            or cfg.has_ignored_ancestor(path, roots)
+                            or cfg.should_ignore_file(os.path.basename(path))):
+                    row = None
+                yield path, row
+
+    def _parse_profile(self, path: str, size: int) -> str | None:
+        ext = os.path.splitext(path)[1].lower()
+        if ext not in DOCUMENT_EXTENSIONS:
+            return None
+        if size > self.config.max_parse_size_bytes:
+            return "skipped_too_large"
+        return f"{ext}:{self.config.max_extracted_chars}"
+
+    def _still_unchanged(self, path: str, row: dict[str, Any]) -> bool:
+        if (row["index_state"] in ("pending", "locked", "error")
+                or row["parse_profile"] != self._parse_profile(path, row["size"])):
+            return False
+        try:
+            # file_identity revalidates the path and rejects links on every visit.
+            identity = file_identity(path)
+            if (identity[2:] != (row["size"], row["mtime_ns"])
+                    or row["disk_identity"] != json.dumps(identity)):
+                return False
+            return row["change_stamp"] == change_stamp(path, os.stat(to_os_path(path)))
+        except (OSError, ValueError):
+            return False
 
     def _process_file(self, file_path: str) -> str:
         try:
@@ -519,10 +638,7 @@ class FileScanner:
             raise OverflowError
         max_bytes = self.config.max_parse_size_bytes
         max_chars = self.config.max_extracted_chars
-        ext = os.path.splitext(norm)[1].lower()
-        parse_profile = None
-        if ext in DOCUMENT_EXTENSIONS:
-            parse_profile = f"{ext}:{max_chars}" if size <= max_bytes else "skipped_too_large"
+        parse_profile = self._parse_profile(norm, size)
 
         existing = self.db.get_file_by_path(norm)
         if (

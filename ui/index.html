@@ -552,7 +552,15 @@
 
               <div class="rule-grid">
                 <div class="rule-field">
-                  <label>后台调度 CPU 阈值 (%)</label>
+                  <label for="setting-scheduler-mode">后台 AI 性能模式</label>
+                  <select id="setting-scheduler-mode" class="text-input">
+                    <option value="eco">节能 · 延长任务间隔</option>
+                    <option value="balanced">均衡 · 日常使用</option>
+                    <option value="fast">快速索引 · 电脑空闲时使用</option>
+                  </select>
+                </div>
+                <div class="rule-field">
+                  <label for="setting-cpu-threshold" title="系统 CPU 占用超过此值时暂停启动新任务">系统 CPU 暂停阈值 (%)</label>
                   <input id="setting-cpu-threshold" class="text-input" type="number" min="10" max="95" />
                 </div>
                 <div class="rule-field">
@@ -651,6 +659,31 @@
                 <div id="settings-ai-progress-sub" class="muted">暂无待处理任务</div>
               </div>
               <div id="settings-status-grid" class="kv-grid"></div>
+              <div class="panel-card-header">
+                <strong>性能诊断</strong>
+                <button type="button" id="performance-refresh" class="ghost-btn compact">刷新性能数据</button>
+              </div>
+              <div id="performance-details" class="kv-grid hidden"></div>
+              <div id="performance-message" class="muted" role="status">本次启动以来，每种模式最近 100 次搜索的服务端耗时。统计不保存搜索词。</div>
+              <div class="panel-card-header">
+                <strong>数据库健康检测</strong>
+                <div class="btn-group">
+                  <button type="button" id="health-check" class="ghost-btn compact">开始检测</button>
+                  <button type="button" id="health-repair" class="primary-btn compact hidden">自动修复索引</button>
+                </div>
+              </div>
+              <div id="health-message" class="muted" role="status">检查数据库页、外键、全文索引和分段向量。大库可能需要几分钟，期间索引写入会等待。</div>
+              <div class="panel-card-header">
+                <strong>索引空间与维护</strong>
+                <div class="btn-group">
+                  <button type="button" id="storage-refresh" class="ghost-btn compact">查看空间明细</button>
+                  <button type="button" id="storage-convert" class="ghost-btn compact">转换旧索引</button>
+                  <button type="button" id="storage-vacuum" class="ghost-btn compact">整理数据库</button>
+                </div>
+              </div>
+              <div class="muted" id="storage-summary"></div>
+              <div id="storage-details" class="kv-grid hidden"></div>
+              <div class="muted" id="storage-message" role="status">新扫描的代码和配置文件已使用紧凑索引。旧库可先转换，再整理以释放磁盘空间。</div>
             </div>
           </details>
         </div>

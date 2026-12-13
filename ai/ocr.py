@@ -35,6 +35,7 @@ class OfflineOCREngine:
         self.config = config
         self._lock = threading.RLock()
         self._engine: Any = None
+        self._engine_threads = 1
         self._last_used_at: float | None = None
         self._last_error: str | None = None
 
@@ -56,16 +57,22 @@ class OfflineOCREngine:
             return OCRResult(skipped_reason="missing_dependency")
 
         with self._lock:
-            engine = self._ensure_loaded()
-            if engine is None:
-                return OCRResult(skipped_reason=self._last_error or "load_failed")
-
             os_path = to_os_path(checked_path(image_path))
             if not os.path.exists(os_path):
                 return OCRResult(skipped_reason="file_missing")
 
             with Image.open(os_path) as img:
-                check_image_budget(img)
+                try:
+                    check_image_budget(img)
+                except ValueError:
+                    return OCRResult(skipped_reason="image_budget_exceeded")
+                if max(img.size) <= 48:
+                    return OCRResult(skipped_reason="tiny_image")
+                engine = self._ensure_loaded()
+                if engine is None:
+                    return OCRResult(skipped_reason=self._last_error or "load_failed")
+                # Bound the RGB buffer before copying and EXIF rotation.
+                img.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
                 transposed = ImageOps.exif_transpose(img)
                 try:
                     with transposed.convert("RGB") as rgb:
@@ -103,13 +110,16 @@ class OfflineOCREngine:
                 if getattr(doc, "needs_pass", False):
                     return OCRResult(skipped_reason="pdf_encrypted")
                 for idx, page in enumerate(doc):
+                    if self.config.do_not_disturb:
+                        # Never commit partially recognized pages as a complete document.
+                        return OCRResult(skipped_reason="paused_dnd")
                     if idx >= max_pages:
                         break
                     width, height = page.rect.width, page.rect.height
                     if (not math.isfinite(width * height) or min(width, height) <= 0
                             or max(width, height) > 32 * min(width, height)):
                         raise ValueError("Unsupported PDF page dimensions")
-                    scale = min(150 / 72, math.sqrt(23_900_000 / (width * height)))
+                    scale = min(150 / 72, 1600 / max(width, height))
                     pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale))
                     with Image.frombytes("RGB", [pix.width, pix.height], pix.samples) as page_img:
                         check_image_budget(page_img)
@@ -164,8 +174,11 @@ class OfflineOCREngine:
         )
 
     def _ensure_loaded(self) -> Any:
+        threads = 2 if self.config.scheduler_mode == "fast" else 1
         if self._engine is not None:
-            return self._engine
+            if self._engine_threads == threads:
+                return self._engine
+            self._release()
         try:
             kwargs = {}
             for kind in ("det", "rec", "cls"):
@@ -179,7 +192,13 @@ class OfflineOCREngine:
             ort.disable_telemetry_events()
             from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-untyped]
 
-            self._engine = RapidOCR(**kwargs)
+            import cv2
+
+            # RapidOCR defaults to enlarging the short edge (even on narrow banners).
+            cv2.setNumThreads(1)
+            self._engine = RapidOCR(**kwargs, intra_op_num_threads=threads, inter_op_num_threads=1,
+                                    det_limit_type="max", max_side_len=1600)
+            self._engine_threads = threads
             self._last_used_at = time.monotonic()
             self._last_error = None
             return self._engine
@@ -220,31 +239,32 @@ class OfflineOCREngine:
             self._lock.release()
 
     def status(self) -> dict[str, Any]:
-        with self._lock:
-            if not self.config.ocr_enabled:
-                state = "disabled"
-                detail = "OCR 已禁用"
-            elif not self.dependency_available():
-                state = "missing_dependency"
-                detail = "未安装 rapidocr-onnxruntime（当前环境保持优雅降级）"
-            elif not self._models_configured():
-                state = "unconfigured"
-                detail = "请配置三个本地 OCR 模型文件"
-            elif self._engine is not None:
-                state = "loaded"
-                detail = "RapidOCR 已加载"
-            else:
-                state = "unloaded"
-                detail = "按需懒加载待命"
+        loaded, last_used = self._engine is not None, self._last_used_at
+        # Read telemetry only. Never wait for inference or run a model from this snapshot.
+        if not self.config.ocr_enabled:
+            state = "disabled"
+            detail = "OCR 已禁用"
+        elif not self.dependency_available():
+            state = "missing_dependency"
+            detail = "未安装 rapidocr-onnxruntime（当前环境保持优雅降级）"
+        elif not self._models_configured():
+            state = "unconfigured"
+            detail = "请配置三个本地 OCR 模型文件"
+        elif loaded:
+            state = "loaded"
+            detail = "RapidOCR 已加载"
+        else:
+            state = "unloaded"
+            detail = "按需懒加载待命"
 
-            remaining: int | None = None
-            if self._engine is not None and self._last_used_at is not None:
-                elapsed = time.monotonic() - self._last_used_at
-                remaining = max(0, int(self.config.embedder_idle_unload_seconds - elapsed))
+        remaining: int | None = None
+        if loaded and last_used is not None:
+            elapsed = time.monotonic() - last_used
+            remaining = max(0, int(self.config.embedder_idle_unload_seconds - elapsed))
 
-            return {
-                "state": state,
-                "detail": detail,
-                "last_error": self._last_error,
-                "idle_seconds_remaining": remaining,
-            }
+        return {
+            "state": state,
+            "detail": detail,
+            "last_error": self._last_error,
+            "idle_seconds_remaining": remaining,
+        }

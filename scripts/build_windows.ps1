@@ -81,13 +81,14 @@ try {
     $stageExe = Assert-ProjectPath (Join-Path $stage 'FileAssistant.exe')
     $smoke = Start-Process -FilePath $stageExe -ArgumentList '--smoke-test' -WindowStyle Hidden -Wait -PassThru
     if ($smoke.ExitCode -ne 0) { throw "Staged package smoke test failed ($($smoke.ExitCode))" }
-    $previous = Assert-ProjectPath (Join-Path $projectRoot ('build\previous-' + [guid]::NewGuid().ToString('N')))
-    New-Item -ItemType Directory -Path $previous | Out-Null
-    $oldExe = Join-Path $previous 'FileAssistant.exe'
-    $oldInternal = Join-Path $previous '_internal'
     if (Get-Process -Name FileAssistant -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $publishedExe }) {
         throw 'Exit FileAssistant before publishing the staged package.'
     }
+    # Move only program files during the swap. Never archive a release.
+    $swap = Assert-ProjectPath (Join-Path $buildRoot 'swap')
+    New-Item -ItemType Directory -Path $swap | Out-Null
+    $oldExe = Join-Path $swap 'FileAssistant.exe'
+    $oldInternal = Join-Path $swap '_internal'
     $installedInternal = $false
     try {
         if (Test-Path -LiteralPath $publishedExe) {
@@ -103,9 +104,10 @@ try {
         if ($installedInternal) { Move-Item -LiteralPath $publishedInternal -Destination $internal }
         if (Test-Path -LiteralPath $oldInternal) { Move-Item -LiteralPath $oldInternal -Destination $publishedInternal }
         if (Test-Path -LiteralPath $oldExe) { Move-Item -LiteralPath $oldExe -Destination $publishedExe }
+        Remove-Item -LiteralPath $swap
         throw
     }
-    Write-Host "Previous program files: $previous"
+    Clear-BuildDirectory $swap
     foreach ($name in @('models', 'bin')) {
         New-Item -ItemType Directory -Force -Path (Assert-ProjectPath (Join-Path $output $name)) | Out-Null
     }

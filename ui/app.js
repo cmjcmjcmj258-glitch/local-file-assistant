@@ -4,6 +4,7 @@
   const state = {
     view: "search",
     searchMode: "fast",
+    semanticSignature: null,
     searchExt: "",
     searchDir: "",
     searchTag: "",
@@ -53,9 +54,12 @@
     dedupJobId: null,
     dedupProgress: null,
     aiModalOpen: false,
+    aiPollVersion: 0,
   };
 
   let searchTimer = null;
+  let searchComposing = false;
+  let searchController = null;
   let searchLoadingTimer = null;
   const tagWrites = new Map();
   let toastTimer = null;
@@ -530,6 +534,7 @@
       processing: "处理中",
       idle: "空闲待命",
       paused_dnd: "勿扰已暂停",
+      paused_memory: "可用内存不足，已暂停",
       paused_high_cpu: "CPU 限流暂停",
       stopped: "已停止",
     };
@@ -540,6 +545,7 @@
     const map = {
       ocr: "离线文字识别 (OCR)",
       text_embed: "文本向量编码",
+      text_passage: "长文档分段索引",
       image_embed: "图像向量编码",
     };
     return map[taskType] || taskType || "AI 任务";
@@ -556,7 +562,7 @@
     const finished = q.finished !== undefined ? Number(q.finished) : completed + skipped + failed;
     const pct = total > 0 ? Math.max(0, Math.min(100, Number(q.percent ?? (finished / total) * 100))) : 100;
     const schedState = sched.state || "idle";
-    const isPaused = schedState === "paused_dnd" || schedState === "paused_high_cpu";
+    const isPaused = ["paused_dnd", "paused_high_cpu", "paused_memory"].includes(schedState);
 
     const pillEl = $("ai-modal-state-pill");
     if (pillEl) {
@@ -631,6 +637,8 @@
       let note = "";
       if (schedState === "paused_dnd") {
         note = "当前处于勿扰模式，后台 OCR 与向量任务已暂停。关闭勿扰后自动恢复。";
+      } else if (schedState === "paused_memory") {
+        note = "系统可用内存不足，暂停后台 AI 任务并尝试释放空闲模型。内存充足后自动恢复。";
       } else if (schedState === "paused_high_cpu") {
         note = `当前系统 CPU 负载高于 ${sched.cpu_threshold_percent ?? 60}%，后台 AI 调度已自动让路，负载下降后恢复。`;
       }
@@ -657,9 +665,29 @@
     aiPollTimer = null;
   }
 
+  async function toggleDnd() {
+    const cur = Boolean(state.status?.ai?.scheduler?.do_not_disturb);
+    try {
+      const res = await apiFetch("/api/ai/dnd", { method: "POST", body: JSON.stringify({ enabled: !cur }) });
+      const enabled = res.do_not_disturb;
+      if (state.config) state.config.do_not_disturb = enabled;
+      $("setting-dnd").checked = enabled;
+      state.status ??= {};
+      state.status.ai ??= {};
+      state.status.ai.scheduler = res.scheduler;
+      renderAiStatusBar(state.status);
+      showToast(enabled ? "已开启勿扰模式，当前任务结束后暂停" : "已关闭勿扰模式", "info");
+      void refreshAiStatusOnce();
+    } catch (err) {
+      showToast(`切换勿扰失败: ${err.message}`, "error");
+    }
+  }
+
   async function refreshAiStatusOnce() {
+    const version = ++state.aiPollVersion;
     try {
       const ai = await apiFetch("/api/ai/status");
+      if (version !== state.aiPollVersion) return;
       if (state.status) state.status.ai = ai;
       else state.status = { ai };
       renderAiStatusBar(state.status);
@@ -698,6 +726,18 @@
 
   function renderAiStatusBar(status) {
     const ai = status.ai || {};
+    if (ai.semantic) {
+      const { has_text, has_image, notice, text_embeddings, image_embeddings } = ai.semantic;
+      const counts = $("settings-vector-counts");
+      if (counts) counts.textContent = `文本 ${text_embeddings} · 分段 ${ai.semantic.text_passages ?? 0} · 图片 ${image_embeddings}`;
+      // Refresh on readiness transitions, not on every new vector or poll.
+      const signature = JSON.stringify([has_text, has_image, notice]);
+      if (state.semanticSignature !== null && state.semanticSignature !== signature &&
+          state.searchMode === "semantic" && !state.searchPending && state.displayedQuery) {
+        void performSearch({ keepSelection: true, refreshPreview: false });
+      }
+      state.semanticSignature = signature;
+    }
     const ocrState = ai.ocr?.state || "unconfigured";
     const textEmbState = ai.embedder?.text_embedder?.state || "unconfigured";
     const clipEmbState = ai.embedder?.clip_embedder?.state || "unconfigured";
@@ -721,7 +761,7 @@
 
     const pillClass = (st) => (st === "loaded" || st === "running" ? "busy" : st === "unloaded" || st === "standby" ? "ready" : "");
     const schedState = ai.scheduler?.state || "idle";
-    const isPaused = schedState === "paused_dnd" || schedState === "paused_high_cpu";
+    const isPaused = ["paused_dnd", "paused_high_cpu", "paused_memory"].includes(schedState);
     let queuePillHtml = "";
     if (pendingQueue > 0) {
       queuePillHtml = `<span class="ai-pill ${isPaused ? "warn" : "busy"}" title="点击查看 AI 后台索引队列进度">队列:${finishedQueue}/${totalQueue} (${Math.round(queuePct)}%)</span>`;
@@ -978,6 +1018,136 @@
     sel.classList.remove("hidden");
   }
 
+  function renderStorageSummary(stats) {
+    $("storage-summary").textContent = `数据库 ${formatBytes(stats.database_bytes)} · 可复用空闲页 ${formatBytes(stats.free_bytes)}`;
+  }
+
+  function renderStorageDetails(stats) {
+    renderStorageSummary(stats);
+    const details = $("storage-details");
+    const entries = [
+      ["普通全文索引块", formatBytes(stats.files_fts_bytes)],
+      ["紧凑全文索引块", formatBytes(stats.compact_fts_bytes)],
+      ["文件文本向量块", formatBytes(stats.text_bytes)],
+      ["图片向量块", formatBytes(stats.image_bytes)],
+      ["共享片段向量", formatBytes(stats.passage_bytes)],
+      ["写入日志（WAL）", formatBytes(stats.wal_bytes)],
+      ["紧凑索引文件", String(stats.compact_files)],
+      ["可转换旧文件", String(stats.legacy_files)],
+    ];
+    renderMetrics(details, entries);
+  }
+
+  function renderMetrics(details, entries) {
+    details.innerHTML = entries.map(([label, value]) =>
+      `<div class="kv-box"><div class="kv-label">${escapeHtml(label)}</div><div class="kv-value">${escapeHtml(value)}</div></div>`
+    ).join("");
+    details.classList.remove("hidden");
+  }
+
+  async function refreshPerformance() {
+    const message = $("performance-message");
+    try {
+      const { search, scan, processed, history = [], slow = [], recovery } = await apiFetch("/api/diagnostics");
+      const timing = s => s.count
+        ? `${s.count} 次 · 平均 ${s.mean_ms} ms · P95 ${s.p95_ms} ms` : "暂无搜索记录";
+      renderMetrics($("performance-details"), [
+        ...(recovery ? [["启动恢复", recovery]] : []),
+        ["快速搜索", timing(search.fast)],
+        ["语义搜索", timing(search.semantic)],
+        ["最近扫描", scan ? `${scan.scanned} 个文件 · 跳过 ${scan.skipped} 个 · ${scan.duration_ms} ms` : "暂无扫描记录"],
+        ["扫描速度", scan?.duration_ms ? `${Math.round(scan.scanned * 1000 / scan.duration_ms)} 个文件/秒` : "暂无数据"],
+        ["语义搜索降级", search.semantic.count ? `${search.semantic.degraded} / ${search.semantic.count} 次` : "暂无数据"],
+        ["本次启动已处理的 AI 任务", `${processed} 个`],
+        ...history.map(h => [h.ended + " · P95", `快速 ${h.fast_ms ?? "—"} / 语义 ${h.semantic_ms ?? "—"} ms`]),
+        ...slow.map(s => [s.time + " · 慢查询", `${s.mode === "fast" ? "快速" : "语义"} ${s.ms} ms · ${s.total} 条 · 偏移 ${s.offset}${s.filtered ? " · 已筛选" : ""}${s.degraded ? " · 已降级" : ""}`]),
+      ]);
+      message.textContent = `${new Date().toLocaleTimeString()} 更新 · 本次启动每种模式最近 100 次搜索，95% 的搜索耗时不超过 P95。列出本次最近 5 条 ≥500 ms 的慢查询。正常退出时保留最近 7 次有搜索记录的会话 P95，不保存搜索词或路径。`;
+    } catch (err) {
+      message.textContent = "刷新失败，" + err.message;
+    }
+  }
+
+  async function checkHealth(repair) {
+    if (storageBusy) return;
+    storageBusy = true;
+    const message = $("health-message");
+    const fix = $("health-repair");
+    const check = $("health-check");
+    check.disabled = fix.disabled = true;
+    try {
+      if (repair && !await openConfirmModal({
+        title: "自动修复索引",
+        message: "将重新检测并修复异常索引，清理失去文件关联的索引记录。缺失的正文需再次扫描提取。",
+        note: "不会改动原文件。修复期间请勿退出，复检失败会回滚。",
+        confirmText: "开始修复",
+      })) return;
+      fix.classList.add("hidden");
+      message.textContent = repair ? "正在修复并复检，请勿退出…" : "正在检测，索引写入会等待…";
+      const r = await apiFetch("/api/diagnostics/" + (repair ? "repair" : "check"), { method: "POST" });
+      if (r.blocked) {
+        message.textContent = r.blocked + " 已停用自动修复。";
+        return;
+      }
+      const names = { fts: "全文校验异常", missing: "缺少全文记录", metadata: "文件信息不符",
+        compact: "紧凑索引名称不符", files_fts: "孤立全文记录", compact_fts: "孤立紧凑记录", passages: "分段向量异常" };
+      const summary = Object.entries(r.repaired || r.issues).filter(([, n]) => n)
+        .map(([key, n]) => `${names[key]} ${n}`).join("、");
+      const status = r.repaired ? "已修复并通过复检" : r.healthy ? "检查通过" : "发现异常";
+      message.textContent = [status, summary, r.issues.passages == null ? "向量引擎不可用，已跳过向量检测" : "",
+        `耗时 ${r.duration_ms} ms`, r.rescan ? `请重新扫描以恢复 ${r.rescan} 个文件的正文。` : ""].filter(Boolean).join(" · ");
+      if (!r.healthy) fix.classList.remove("hidden");
+    } catch (err) {
+      message.textContent = err.message;
+    } finally {
+      check.disabled = fix.disabled = storageBusy = false;
+    }
+  }
+
+  let storageBusy = false;
+  async function manageStorage(action) {
+    if (storageBusy) return;
+    storageBusy = true;
+    const message = $("storage-message");
+    const buttons = ["refresh", "convert", "vacuum"].map(key => $("storage-" + key));
+    buttons.forEach(btn => { btn.disabled = true; });
+    try {
+      message.textContent = "正在统计索引空间…";
+      const stats = await apiFetch("/api/storage");
+      renderStorageDetails(stats);
+      message.textContent = "各项为数据块大小，不含原文、元数据及页面开销。空闲页可以复用，实际释放量以整理结果为准。";
+      if (action === "refresh") return;
+      const convert = action === "convert";
+      if (convert && !stats.legacy_files) {
+        message.textContent = "没有需要转换的旧索引。";
+        return;
+      }
+      const confirmed = await openConfirmModal({
+        title: convert ? "转换旧索引" : "整理数据库",
+        message: convert
+          ? `将 ${stats.legacy_files} 份代码、配置等文件转为紧凑索引。保留已提取的正文，搜索排序可能变化。完成后可再整理数据库。`
+          : `数据库当前为 ${formatBytes(stats.database_bytes)}，其中空闲页 ${formatBytes(stats.free_bytes)}。将重新打包数据库以回收空间。`,
+        note: `不改动原文件。请预留 ${formatBytes(stats.database_bytes * 2)} 磁盘空间。维护期间索引写入会等待，请勿退出程序。`,
+        confirmText: convert ? "开始转换" : "开始整理",
+      });
+      if (!confirmed) return;
+      message.textContent = convert ? "正在重建并校验全文索引，请勿退出…" : "正在整理数据库，请勿退出…";
+      const { before, after, converted } = await apiFetch("/api/storage/" + action, { method: "POST" });
+      renderStorageDetails(after);
+      const saved = before.database_bytes - after.database_bytes;
+      message.textContent = convert
+        ? `已转换 ${converted} 份旧索引。可继续整理数据库以回收空闲页。`
+        : `整理完成。数据库由 ${formatBytes(before.database_bytes)} 变为 ${formatBytes(after.database_bytes)}。` +
+          (saved > 0 ? `减少 ${formatBytes(saved)}。` : "");
+    } catch (err) {
+      message.textContent = err.message;
+      showToast(err.message, "error");
+    } finally {
+      storageBusy = false;
+      buttons.forEach(btn => { btn.disabled = false; });
+    }
+  }
+
   function renderSettings(config, status) {
     const hotkeyVal = config.hotkey || "Alt+Space";
     if (!state.hotkeyDirty && !state.settingsDirty) {
@@ -990,6 +1160,7 @@
       $("setting-theme").value = config.theme || "light";
       $("setting-ignore-dirs").value = (config.ignore_dirs || []).join(", ");
 
+      $("setting-scheduler-mode").value = config.scheduler_mode || "balanced";
       $("setting-cpu-threshold").value = config.scheduler_cpu_threshold_percent ?? 60;
       $("setting-llm-timeout").value = config.llm_idle_timeout_seconds ?? 180;
       $("setting-embed-timeout").value = config.embedder_idle_unload_seconds ?? 180;
@@ -1084,11 +1255,16 @@
 
     const ai = status.ai || {};
     const q = ai.scheduler?.queue || {};
+    renderStorageSummary(status.sqlite);
+    const lastScan = status.scanner?.last_scan_stats;
     const kv = $("settings-status-grid");
     kv.innerHTML = `
       <div class="kv-box"><div class="kv-label">本地数据库</div><div class="kv-value">${escapeHtml(status.sqlite.journal_mode)} · 向量引擎 ${status.index.vec_available ? "可用" : "不可用"}</div></div>
+      <div class="kv-box"><div class="kv-label">最近扫描 · 监听根目录</div><div class="kv-value">${lastScan
+        ? `USN 增量 ${Number(lastScan.journal_roots || 0)} · 完整遍历 ${Number(lastScan.full_roots || 0)} · 检查 ${Number(lastScan.scanned || 0)} 项${lastScan.cancelled ? "（已停止）" : ""}`
+        : "本次运行尚无扫描记录"}</div></div>
       <div class="kv-box"><div class="kv-label">后台任务队列</div><div class="kv-value">CPU ${ai.scheduler?.cpu_percent ?? 0}% · 待处理 ${q.pending ?? 0}</div></div>
-      <div class="kv-box"><div class="kv-label">已生成向量</div><div class="kv-value">文本 ${status.index.text_embeddings ?? 0} · 图片 ${status.index.image_embeddings ?? 0}</div></div>
+      <div class="kv-box"><div class="kv-label">已生成向量</div><div id="settings-vector-counts" class="kv-value">文本 ${status.index.text_embeddings ?? 0} · 分段 ${status.index.text_passages ?? 0} · 图片 ${status.index.image_embeddings ?? 0}</div></div>
       <div class="kv-box"><div class="kv-label">离线文字识别 (OCR)</div><div class="kv-value">${escapeHtml(ai.ocr?.detail || "-")}</div></div>
       <div class="kv-box"><div class="kv-label">语义向量模型</div><div class="kv-value">${escapeHtml(ai.embedder?.text_embedder?.detail || "-")}</div></div>
       <div class="kv-box"><div class="kv-label">本地大模型 (LLM)</div><div class="kv-value">${escapeHtml(ai.llm?.detail || "-")}</div></div>
@@ -1231,6 +1407,10 @@
       percentText = `${Math.round(pct)}%`;
     }
 
+    if (progress.source === "startup") {
+      const mode = progress.journal_roots && !progress.full_roots ? "USN 增量同步" : "启动同步";
+      labelText = `${mode} · ${labelText}`;
+    }
     const labelEl = $("scan-progress-label");
     if (labelEl) labelEl.textContent = labelText;
     const percentEl = $("scan-progress-percent");
@@ -1629,30 +1809,23 @@
     return `<svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 3.5h6.5L15 7v9.5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/><path d="M11.5 3.5V7H15"/></svg>`;
   }
 
-  function isVectorConfigured() {
-    const emb = state.status?.ai?.embedder;
-    const textState = emb?.text_embedder?.state;
-    const clipState = emb?.clip_embedder?.state;
-    return isAiReadyState(textState) || isAiReadyState(clipState);
-  }
-
-  function setSearchMode(mode, { announce = true } = {}) {
+  async function setSearchMode(mode, { announce = true } = {}) {
     const next = mode === "semantic" ? "semantic" : "fast";
     state.searchMode = next;
     $("mode-fast-btn")?.classList?.toggle("active", next === "fast");
     $("mode-semantic-btn")?.classList?.toggle("active", next === "semantic");
-    if (announce) {
+    const result = await performSearch();
+    if (announce && result && next === state.searchMode) {
       if (next === "semantic") {
-        if (state.status && !isVectorConfigured()) {
-          showToast("已切换为智能语义搜索（未配置本地向量模型，将自动回退关键词匹配）", "warn");
+        if (result.degraded_reason) {
+          showToast("智能语义搜索受限，请查看搜索栏下方提示", "warn");
         } else {
-          showToast("已切换为智能语义搜索", "success");
+          showToast("已切换为智能语义搜索", "info");
         }
       } else {
         showToast("已切换为关键词搜索", "info");
       }
     }
-    return performSearch();
   }
 
   function updateClearSearchButton() {
@@ -1683,6 +1856,8 @@
   }
 
   async function performSearch({ keepSelection = false, append = false, refreshPreview = true } = {}) {
+    if (typeof clearTimeout === "function") clearTimeout(searchTimer);
+    if (searchComposing) return;
     const q = $("search-input").value.trim();
     const ext = state.searchExt;
     const dirPrefix = state.searchDir;
@@ -1700,6 +1875,9 @@
     const query = params.toString();
     if (append && (state.searchPending || query !== state.displayedQuery)) return;
     if (offset > 0) params.set("offset", String(offset));
+    if (!append && state.searchMode === "fast" && Array.from(q).length < 3) params.set("defer_total", "true");
+    searchController?.abort();
+    searchController = typeof AbortController === "function" ? new AbortController() : null;
     const version = ++state.searchVersion;
     state.searchPending = true;
     if (!append) {
@@ -1717,7 +1895,7 @@
     }
 
     try {
-      const res = await apiFetch(`/api/search?${params.toString()}`);
+      const res = await apiFetch(`/api/search?${params.toString()}`, { signal: searchController?.signal });
       if (version !== state.searchVersion) return;
       state.displayedQuery = query;
       const prevSelected = keepSelection ? getSelectedSearchItem() : null;
@@ -1754,12 +1932,10 @@
 
       const banner = $("search-mode-banner");
       if (banner) {
-        const showDegraded = Boolean((res.degraded_reason && q) || (state.searchMode === "semantic" && state.status && !isVectorConfigured()));
-        if (showDegraded) {
-          const reasonText = res.degraded_reason || "未配置离线语义模型，当前已自动切换为“关键词与文件名匹配”，依然可以正常搜索。";
+        if (state.searchMode === "semantic" && res.degraded_reason) {
           banner.innerHTML = `
-            <span>${escapeHtml(reasonText)}</span>
-            <button class="chip-btn" id="banner-open-ai-settings">了解/配置 AI 模型</button>
+            <span>${escapeHtml(res.degraded_reason)}</span>
+            <button class="chip-btn" id="banner-open-ai-settings">查看 AI 设置</button>
           `;
           banner.classList?.remove("hidden");
           $("banner-open-ai-settings")?.addEventListener("click", openAiSettingsSection);
@@ -1769,15 +1945,46 @@
       }
 
       renderSearchResults();
+      if (res.total_exact === false) {
+        if (typeof clearTimeout === "function") clearTimeout(searchLoadingTimer);
+        $("search-list")?.classList?.remove("is-loading");
+        if (countEl) countEl.textContent = `已显示 ${newItems.length} 个文件，正在统计…`;
+        // Keep the rendered rows and selection usable during the exact count.
+        params.delete("defer_total");
+        let exact;
+        try {
+          exact = await apiFetch(`/api/search?${params.toString()}`, { signal: searchController?.signal });
+        } catch (err) {
+          if (version !== state.searchVersion) return;
+          if (countEl) countEl.textContent = `已显示 ${newItems.length} 个文件，统计失败`;
+          throw err;
+        }
+        if (version !== state.searchVersion) return;
+        if (exact.items.length !== newItems.length || exact.items.some((item, i) => item.id !== newItems[i].id)) {
+          const selected = getSelectedSearchItem()?.id;
+          state.searchItems = exact.items;
+          state.selectedIndex = exact.items.findIndex(item => item.id === selected);
+          state.searchTotal = exact.total;
+          renderSearchResults();
+        } else {
+          state.searchTotal = exact.total;
+          renderSearchMore($("search-list"));
+        }
+        if (countEl) countEl.textContent = q || ext || dirPrefix || state.searchTag
+          ? `找到 ${exact.total} 个文件` : `最近文件 (${exact.items.length}/${exact.total})`;
+        Object.assign(res, exact);
+      }
       if (state.previewOpen && state.selectedIndex < 0) {
         closePreview();
       } else if (refreshPreview && state.previewOpen && state.selectedIndex >= 0 && (!append || keptPathChanged)) {
         loadPreviewForSelected();
       }
+      return res;
     } catch (err) {
       if (version === state.searchVersion) showToast(`搜索失败: ${err.message}`, "error");
     } finally {
       if (version === state.searchVersion) {
+        searchController = null;
         state.searchPending = false;
         if (typeof clearTimeout === "function") clearTimeout(searchLoadingTimer);
         $("search-list")?.classList?.remove("is-loading");
@@ -1919,7 +2126,9 @@
         .slice(0, 3)
         .map((t) => `<button type="button" class="tag-chip tag-chip-clickable" data-filter-tag="${escapeHtml(t)}" title="按标签筛选">${escapeHtml(t)}</button>`)
         .join("");
-      const sourceText = (item.match_sources || []).map(translateMatchSource).join(" + ");
+      const sourceText = (item.match_sources || []).map(source =>
+        source === "vector" && item.passage_number ? `语义第 ${item.passage_number} 段` : translateMatchSource(source)
+      ).join(" + ");
       const catClass = getFileCategoryClass(item.ext);
 
       row.innerHTML = `
@@ -1976,6 +2185,10 @@
       list.appendChild(row);
     });
 
+    renderSearchMore(list);
+  }
+
+  function renderSearchMore(list) {
     if (state.displayedQuery && state.searchItems.length < state.searchTotal) {
       const wrap = document.createElement("div");
       wrap.className = "load-more-wrap";
@@ -2111,6 +2324,10 @@
       html += `<div class="kv-grid" style="grid-template-columns: repeat(2, minmax(0, 1fr));">
         ${metaRows.map(([k, v]) => `<div class="kv-box"><div class="kv-label">${escapeHtml(k)}</div><div class="kv-value">${escapeHtml(v)}</div></div>`).join("")}
       </div>`;
+      if (item.passage_number && item.passage_text) {
+        html += `<div class="kv-label">语义命中 · 第 ${escapeHtml(String(item.passage_number))} 段（索引时的正文）</div>
+          <pre class="preview-excerpt">${escapeHtml(item.passage_text)}</pre>`;
+      }
       if (data.content_excerpt) {
         if (data.preview_type === "markdown") {
           html += `<div class="preview-markdown">${renderMarkdownSafe(data.content_excerpt)}</div>`;
@@ -4092,6 +4309,34 @@
   }
 
   // ---------------- Event Wiring ----------------
+  function wireSearchInput() {
+    // An IME can pause for seconds between keystrokes before committing a word.
+    function scheduleSearch(event) {
+      state.searchVersion++;
+      searchController?.abort();
+      state.searchPending = false;
+      clearTimeout(searchLoadingTimer);
+      $("search-list")?.classList?.remove("is-loading");
+      state.displayedQuery = null;
+      const more = $("search-load-more-btn");
+      if (more) more.disabled = true;
+      updateClearSearchButton();
+      clearTimeout(searchTimer);
+      if (searchComposing || event.isComposing) return;
+      const short = Array.from($("search-input").value.trim()).length < 3;
+      searchTimer = setTimeout(performSearch, short ? 180 : 100);
+    }
+    $("search-input").addEventListener("compositionstart", event => {
+      searchComposing = true;
+      scheduleSearch(event);
+    });
+    $("search-input").addEventListener("compositionend", event => {
+      searchComposing = false;
+      scheduleSearch(event);
+    });
+    $("search-input").addEventListener("input", scheduleSearch);
+  }
+
   function wireEvents() {
     document.querySelector(".nav-tabs")?.addEventListener("mousedown", (e) => e.stopPropagation());
     document.querySelector(".topbar-actions")?.addEventListener("mousedown", (e) => e.stopPropagation());
@@ -4224,16 +4469,7 @@
       }
     });
 
-    // Search input (120ms debounce) & filters
-    $("search-input").addEventListener("input", () => {
-      state.searchVersion++;
-      state.displayedQuery = null;
-      const more = $("search-load-more-btn");
-      if (more) more.disabled = true;
-      updateClearSearchButton();
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(performSearch, 120);
-    });
+    wireSearchInput();
     $("search-clear-btn").addEventListener("click", () => {
       $("search-input").value = "";
       updateClearSearchButton();
@@ -4753,16 +4989,7 @@
 
     // Statusbar DND, Unload & Mini Scan
     $("quick-scan-mini-btn").addEventListener("click", () => runScanAndRefresh(true));
-    $("dnd-toggle-btn").addEventListener("click", () => withButtonBusy($("dnd-toggle-btn"), "切换中…", async () => {
-      const cur = Boolean(state.status?.ai?.scheduler?.do_not_disturb);
-      try {
-        await apiFetch("/api/ai/dnd", { method: "POST", body: JSON.stringify({ enabled: !cur }) });
-        await refreshStatusAndConfig();
-        showToast(!cur ? "已开启勿扰模式（暂停后台 AI 任务）" : "已关闭勿扰模式", "info");
-      } catch (err) {
-        showToast(`切换勿扰失败: ${err.message}`, "error");
-      }
-    }));
+    $("dnd-toggle-btn").addEventListener("click", () => withButtonBusy($("dnd-toggle-btn"), "切换中…", toggleDnd));
 
     function triggerUnloadAll(triggerBtn) {
       return withButtonBusy(triggerBtn, "释放中…", async () => {
@@ -4965,6 +5192,7 @@
         ...(hotkey ? { hotkey } : {}),
         theme,
         ignore_dirs: ignoreDirs,
+        scheduler_mode: $("setting-scheduler-mode").value || "balanced",
         scheduler_cpu_threshold_percent: Number($("setting-cpu-threshold").value) || 60,
         llm_idle_timeout_seconds: Number($("setting-llm-timeout").value) || 180,
         embedder_idle_unload_seconds: Number($("setting-embed-timeout").value) || 180,
@@ -5011,6 +5239,12 @@
       }
     }));
     $("scan-now-btn").addEventListener("click", () => runScanAndRefresh(true));
+    $("performance-refresh").addEventListener("click", () => withButtonBusy($("performance-refresh"), "刷新中…", refreshPerformance));
+    $("health-check").addEventListener("click", () => checkHealth(false));
+    $("health-repair").addEventListener("click", () => checkHealth(true));
+    for (const action of ["refresh", "convert", "vacuum"]) {
+      $("storage-" + action).addEventListener("click", () => manageStorage(action));
+    }
     $("enqueue-ai-btn").addEventListener("click", () => withButtonBusy($("enqueue-ai-btn"), "入队中…", async () => {
       try {
         const res = await apiFetch("/api/ai/queue/enqueue", { method: "POST" });

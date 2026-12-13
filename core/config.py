@@ -61,6 +61,7 @@ class AppConfig(BaseModel):
 
     # Phase 3: Idle Scheduler & Resource Control
     scheduler_enabled: bool = True
+    scheduler_mode: Literal["eco", "balanced", "fast"] = "balanced"
     scheduler_cpu_threshold_percent: float = 60.0
     scheduler_batch_size: int = 4
     scheduler_idle_sleep_seconds: float = 2.0
@@ -79,6 +80,9 @@ class AppConfig(BaseModel):
     clip_image_model_path: str | None = None
     clip_tokenizer_path: str | None = None
     clip_embedding_dim: int = 512
+    # Minimum cosine similarity for vector-only candidates, tuned separately per encoder.
+    text_min_similarity: float = Field(default=0.35, ge=-1, le=1)
+    clip_min_similarity: float = Field(default=0.40, ge=-1, le=1)
     embedder_idle_unload_seconds: int = 180
 
     # Phase 3: On-Demand Local LLM (llama-server subprocess)
@@ -194,18 +198,20 @@ class AppConfig(BaseModel):
             kept.append(root)
         return kept
 
-    def authorize_path(self, path: str | Path, *, archive: bool = False) -> str:
+    def _authorized_path_and_roots(self, path: str | Path, archive: bool) -> tuple[str, list[str]]:
         norm = checked_path(path)
         roots = self.authorized_roots(archive=archive)
         if (self.is_protected_internal_path(norm) or self.is_system_path(norm)
                 or not any(is_subpath(norm, root) for root in roots)):
             raise ValueError(f"Path is outside authorized directories or in a protected internal directory: {norm}")
-        return norm
+        return norm, roots
+
+    def authorize_path(self, path: str | Path, *, archive: bool = False) -> str:
+        return self._authorized_path_and_roots(path, archive)[0]
 
     def authorize_file(self, path: str | Path, *, archive: bool = False) -> str:
-        norm = self.authorize_path(path, archive=archive)
-        roots = self.authorized_roots(archive=archive)
-        if (self.should_ignore_path_ancestors(norm, relative_to_roots=roots)
+        norm, roots = self._authorized_path_and_roots(path, archive)
+        if (self.has_ignored_ancestor(norm, roots)
                 or self.should_ignore_file(os.path.basename(norm))):
             raise ValueError(f"File excluded by current settings: {norm}")
         return norm
@@ -226,12 +232,12 @@ class AppConfig(BaseModel):
         )
 
     def _internal_protected_dirs(self) -> list[str]:
-        db_parent = os.path.dirname(self.resolved_db_path)
+        data_dir = self.resolved_data_dir
         return [
-            self.resolved_data_dir,
-            self.resolved_quarantine_dir,
+            data_dir,
             self.resolved_models_dir,
-            db_parent,
+            *([self.resolved_quarantine_dir] if self.quarantine_dir else []),
+            *([os.path.dirname(self.resolved_db_path)] if self.db_path else []),
             *([str(runtime_root())] if is_frozen() else []),
         ]
 

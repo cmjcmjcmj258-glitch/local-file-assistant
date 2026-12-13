@@ -173,6 +173,8 @@ def test_semantic_sql_paging_beyond_bind_limit(env, monkeypatch):
         """, (prefix, os.path.normcase(prefix), prefix))
         conn.execute("INSERT INTO files_fts(rowid,filename,content,path) SELECT id,filename,'orchard',path FROM files")
     db.set_file_tags(1, ["manual"])
+    # Exercise actual hybrid pagination; an empty vector table now reports fallback.
+    db.upsert_text_embedding(1, np.ones(512, dtype=np.float32))
     embedder = create_app(env["config"], start_watcher=False, start_scheduler=False).state.embedder
     monkeypatch.setattr(embedder, "is_text_ready", lambda: True)
     monkeypatch.setattr(embedder, "encode_text", lambda q: np.ones(512, dtype=np.float32))

@@ -199,6 +199,7 @@ class DesktopApplication:
             config=self.config,
             config_path=self.config_path,
             start_watcher=True,
+            sync_on_startup=True,
             on_hotkey_change=self._handle_api_hotkey_change,
             on_watcher_change=lambda _running: self.tray_ctrl.update_menu(),
             local_origin=f"http://127.0.0.1:{self.port}",
@@ -379,6 +380,7 @@ class DesktopApplication:
             ("embedder", lambda: self.api_app.state.embedder.unload_all(wait=False)),
             ("llm", lambda: self.api_app.state.llm.shutdown()),
             ("server", self.server.stop),
+            ("database", lambda: self.api_app.state.db.close()),
         ]
         for name, fn in cleanup_steps:
             try:
@@ -573,6 +575,10 @@ def smoke_test() -> None:
             results = json.loads(request("GET", "/api/search?q=smoke&mode=semantic"))
             if results["total"] != 1 or not results["degraded_reason"]:
                 raise RuntimeError("Packaged zero-model search did not return its sample")
+            if not json.loads(request("POST", "/api/diagnostics/check", b"{}")).get("healthy"):
+                raise RuntimeError("Packaged index check failed")
+            if json.loads(request("GET", "/api/diagnostics"))["search"]["semantic"]["count"] != 1:
+                raise RuntimeError("Packaged search timing missing")
             with app.state.db.read_conn() as sqlite:
                 version = sqlite.execute("SELECT vec_version()").fetchone()[0]
             from ai.ocr import OfflineOCREngine

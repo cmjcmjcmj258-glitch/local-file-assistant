@@ -5,6 +5,7 @@ import importlib.util
 import logging
 import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
 import numpy as np
@@ -102,6 +103,7 @@ class LocalEmbedder:
         self._last_used_clip_text: float | None = None
         self._last_used_clip_image: float | None = None
         self._last_error: str | None = None
+        self._query_cache: OrderedDict[tuple[bool, str], np.ndarray] = OrderedDict()
 
     @staticmethod
     def dependency_available() -> bool:
@@ -139,6 +141,7 @@ class LocalEmbedder:
         opts = ort.SessionOptions()
         opts.intra_op_num_threads = 2
         opts.inter_op_num_threads = 1
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
         return ort.InferenceSession(
             to_os_path(checked_path(model_path)),
             sess_options=opts,
@@ -197,24 +200,110 @@ class LocalEmbedder:
         outputs = session.run(None, feed)
         return _pool_text_output(outputs, mask, mode=mode)
 
+    def encode_query(self, query: str, *, clip: bool) -> np.ndarray | None:
+        """Keep only successful query vectors in memory for the life of the loaded models."""
+        key = (clip, query.strip()[:512 if clip else 4000])
+        with self._lock:
+            cached = self._query_cache.get(key)
+            if cached is not None:
+                self._query_cache.move_to_end(key)
+                return cached
+            vec = self.encode_clip_text(query) if clip else self.encode_text(query)
+            if vec is None:
+                # After an inference error, recheck the model on the next search.
+                self._query_cache.clear()
+            else:
+                self._query_cache[key] = vec
+                if len(self._query_cache) > 64:
+                    self._query_cache.popitem(last=False)
+            return vec
+
+    def _ensure_text_session(self) -> None:
+        if self._text_session is None:
+            session = self._create_session(self.config.model_path("text_embedding_model_path"))
+            eff_len, pad_len = self._text_input_spec(session, 512)
+            tokenizer = self._load_tokenizer(
+                self.config.model_path("text_embedding_tokenizer_path"), max_length=eff_len, pad_to=pad_len,
+            )
+            self._text_session, self._text_tokenizer = session, tokenizer
+        self._last_used_text = time.monotonic()
+
+    def passage_window(self, content: str, offset: int) -> tuple[int, int, int | None] | None:
+        """Character offsets in the extracted body. Tokenize just the next bounded window."""
+        while offset < len(content) and content[offset].isspace():
+            offset += 1
+        if offset >= len(content):
+            return None
+        window = content[offset:offset + 4000]
+        with self._lock:
+            self._ensure_text_session()
+            encoded = self._text_tokenizer.encode(window)
+            spans = [(a, b) for a, b in encoded.offsets if b > a]
+        if not spans:
+            raise ValueError("Text tokenizer returned no usable passage offsets")
+        if len(spans) <= 384 and not encoded.overflowing and offset + len(window) == len(content):
+            return offset, len(content), None
+
+        count = min(384, len(spans))
+        # Prefer a paragraph or sentence boundary in the last quarter of the window.
+        for i in range(count - 1, count * 3 // 4, -1):
+            if window[spans[i][1] - 1] in "。！？.!?" or "\n" in window[spans[i][1]:spans[i + 1][0] if i + 1 < len(spans) else None]:
+                count = i + 1
+                break
+        end = offset + spans[count - 1][1]
+        overlap = min(64, count // 3)
+        resume = offset + spans[count - overlap][0] if overlap else end
+        return offset, end, resume if resume > offset else end
+
+    def encode_text_batch(self, texts: list[str]) -> list[np.ndarray | None]:
+        """Use one dynamic ONNX batch, retaining scalar support for static exports."""
+        cleaned = [t.strip()[:4000] for t in texts]
+        if len(texts) > 1 and all(cleaned) and self.is_text_ready():
+            with self._lock:
+                try:
+                    self._ensure_text_session()
+                    session, tok = self._text_session, self._text_tokenizer
+                    inputs = session.get_inputs()
+                    if not any(isinstance(inp.shape[0], int) for inp in inputs):
+                        items = tok.encode_batch(cleaned)
+                        names = {inp.name for inp in inputs}
+                        # Avoid padding a short query to the length of a long document.
+                        groups = {}
+                        for i, item in enumerate(items):
+                            size = len(item.ids)
+                            bucket = (max(16, size) - 1).bit_length() if "attention_mask" in names else size
+                            groups.setdefault(bucket, []).append(i)
+                        result = [None] * len(items)
+                        for indices in groups.values():
+                            width = max(len(items[i].ids) for i in indices)
+                            ids = np.full((len(indices), width), tok.token_to_id("[PAD]") or 0, dtype=np.int64)
+                            mask = np.zeros_like(ids)
+                            types = np.zeros_like(ids)
+                            for row, i in enumerate(indices):
+                                item = items[i]
+                                n = len(item.ids)
+                                ids[row, :n] = item.ids
+                                mask[row, :n] = item.attention_mask
+                                types[row, :n] = item.type_ids
+                            data = {"input_ids": ids, "text": ids, "attention_mask": mask, "token_type_ids": types}
+                            outputs = session.run(None, {name: data[name] for name in names})
+                            for row, i in enumerate(indices):
+                                result[i] = _pool_text_output([out[row:row+1] for out in outputs], mask[row:row+1])
+                        if all(v.size == self.config.text_embedding_dim for v in result):
+                            self._last_used_text = time.monotonic()
+                            self._last_error = None
+                            return result
+                except Exception as exc:
+                    logger.debug("Retrying text batch individually: %s", exc)
+        return [self.encode_text(t) for t in texts]
+
     def encode_text(self, text: str) -> np.ndarray | None:
         cleaned = (text or "").strip()
         if not cleaned or not self.is_text_ready():
             return None
         with self._lock:
             try:
-                if self._text_session is None:
-                    assert self.config.text_embedding_model_path is not None
-                    assert self.config.text_embedding_tokenizer_path is not None
-                    session = self._create_session(self.config.model_path("text_embedding_model_path"))
-                    eff_len, pad_len = self._text_input_spec(session, 512)
-                    tokenizer = self._load_tokenizer(
-                        self.config.model_path("text_embedding_tokenizer_path"),
-                        max_length=eff_len,
-                        pad_to=pad_len,
-                    )
-                    self._text_session, self._text_tokenizer = session, tokenizer
-                    self._last_used_text = time.monotonic()
+                self._ensure_text_session()
                 vec = self._run_text_session(self._text_session, self._text_tokenizer, cleaned[:4000], mode="text")
                 expected_dim = int(self.config.text_embedding_dim)
                 if vec.shape[0] != expected_dim:
@@ -328,10 +417,12 @@ class LocalEmbedder:
             if self._clip_text_session is None and self._clip_image_session is None:
                 self._clip_tokenizer = None
             if unloaded:
+                self._query_cache.clear()
                 gc.collect()
         return unloaded
 
     def _release_all(self) -> bool:
+        self._query_cache.clear()
         had_any = any(
             x is not None
             for x in (
@@ -369,22 +460,22 @@ class LocalEmbedder:
 
     def status(self) -> dict[str, Any]:
         deps_ok = self.dependency_available()
-        with self._lock:
-            def _state(configured: bool, loaded: bool) -> dict[str, str]:
-                if not deps_ok:
-                    return {"state": "missing_dependency", "detail": "未安装 onnxruntime / tokenizers"}
-                if not configured:
-                    return {"state": "unconfigured", "detail": "未配置本地 ONNX 模型文件"}
-                if loaded:
-                    return {"state": "loaded", "detail": "ONNX 会话已加载"}
-                return {"state": "unloaded", "detail": "按需懒加载待命"}
+        # Read telemetry only. Never wait for inference or run a model from this snapshot.
+        def _state(configured: bool, loaded: bool) -> dict[str, str]:
+            if not deps_ok:
+                return {"state": "missing_dependency", "detail": "未安装 onnxruntime / tokenizers"}
+            if not configured:
+                return {"state": "unconfigured", "detail": "未配置本地 ONNX 模型文件"}
+            if loaded:
+                return {"state": "loaded", "detail": "ONNX 会话已加载"}
+            return {"state": "unloaded", "detail": "按需懒加载待命"}
 
-            return {
-                "dependency_available": deps_ok,
-                "text_embedder": _state(self._text_paths_configured(), self._text_session is not None),
-                "clip_embedder": _state(
-                    self._clip_text_paths_configured() or self._clip_image_paths_configured(),
-                    self._clip_text_session is not None or self._clip_image_session is not None,
-                ),
-                "last_error": self._last_error,
-            }
+        return {
+            "dependency_available": deps_ok,
+            "text_embedder": _state(self._text_paths_configured(), self._text_session is not None),
+            "clip_embedder": _state(
+                self._clip_text_paths_configured() or self._clip_image_paths_configured(),
+                self._clip_text_session is not None or self._clip_image_session is not None,
+            ),
+            "last_error": self._last_error,
+        }

@@ -23,6 +23,7 @@ from ai.ocr import OfflineOCREngine
 from api.routes import router as api_router
 from core.config import AppConfig, default_config_path, load_config
 from core.db import Database
+from core.diagnostics import begin_session, finish_session, recover_indexes
 from core.dedup import DedupEngine
 from core.rules import RuleEngine
 from core.scanner import DirectoryWatcher, FileScanner
@@ -40,6 +41,7 @@ def create_app(
     config_path: str | None = None,
     start_watcher: bool = True,
     start_scheduler: bool = True,
+    sync_on_startup: bool = False,
     on_hotkey_change: Callable[[str], None] | None = None,
     on_watcher_change: Callable[[bool], None] | None = None,
     local_origin: str = "http://127.0.0.1:8765",
@@ -74,6 +76,8 @@ def create_app(
             text_dim=config.text_embedding_dim,
             clip_dim=config.clip_embedding_dim,
         )
+        interrupted, app.state.history = begin_session(db)
+        app.state.recovery = "上次异常退出，正在检查索引…" if interrupted else None
         tx.recover_interrupted()
         # Missing settings must not erase an existing library. Explicit removals run in PUT /config.
         if config.authorized_roots(archive=True):
@@ -83,17 +87,24 @@ def create_app(
             db.delete_files_matching_ignore(config)
             if db.sync_vector_models(config):
                 scheduler.enqueue_all_indexed()
+            else:
+                scheduler.enqueue_passages()
         if start_watcher and config.enable_watchdog and config.resolved_watch_dirs:
             watcher.start()
+            if sync_on_startup:
+                scanner.start_background_scan(source="startup")
         if start_scheduler and config.scheduler_enabled:
             scheduler.start()
 
         async def reap_idle_models():
             while True:
                 await asyncio.sleep(5)
-                await asyncio.to_thread(ocr.unload_if_idle)
-                await asyncio.to_thread(embedder.unload_if_idle)
+                await asyncio.to_thread(scheduler.reap_models)
 
+        async def recover():
+            app.state.recovery = await asyncio.to_thread(recover_indexes, db)
+
+        recovery = asyncio.create_task(recover()) if interrupted else None
         reaper = asyncio.create_task(reap_idle_models())
         try:
             yield
@@ -112,6 +123,9 @@ def create_app(
             dedup.wait_for_dedup(timeout=2.0)
             ocr.unload(wait=False)
             embedder.unload_all(wait=False)
+            if recovery:
+                await recovery
+            finish_session(db, search_engine.performance())
             db.close()
 
     # Disable Swagger UI / ReDoc so no external CDN resources are ever requested.

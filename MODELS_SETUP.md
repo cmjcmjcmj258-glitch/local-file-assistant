@@ -63,7 +63,8 @@ Windows 便携版将离线权重和 tokenizer 放在 EXE 同级的 `models/`，�
 | :--- | :--- | :--- |
 | `models_dir` | `"./models"` | 本地模型根目录（自动排除在文件扫描之外） |
 | `scheduler_enabled` | `true` | 是否开启低优先级后台 AI 调度器 |
-| `scheduler_cpu_threshold_percent` | `60.0` | CPU 占用超过该阈值时自动暂停 OCR 与向量计算 |
+| scheduler_mode | balanced | 节能（eco）、均衡（balanced）、快速索引（fast）。节能和均衡使用单线程 OCR 推理并按任务耗时休息，快速模式使用两个推理线程，缩短任务间隔。 |
+| scheduler_cpu_threshold_percent | 60.0 | 系统 CPU 占用超过该值时暂停领取新任务，已启动的单次推理会继续执行。 |
 | `scheduler_batch_size` | `4` | 每轮休眠前处理的小批次任务数 |
 | `do_not_disturb` | `false` | 勿扰模式开关（开启后立即暂停后台 AI 队列） |
 | `ocr_enabled` | `true` | 是否对截图/图片执行离线 OCR（写入 `files_fts`） |
@@ -77,6 +78,8 @@ Windows 便携版将离线权重和 tokenizer 放在 EXE 同级的 `models/`，�
 | `clip_image_model_path` | `null` | 多模态 CLIP 图像编码器 `.onnx` 路径 |
 | `clip_tokenizer_path` | `null` | 多模态 CLIP `tokenizer.json` 路径 |
 | `clip_embedding_dim` | `512` | 图文向量维度（Chinese-CLIP ViT-B/16 为 `512`） |
+| `text_min_similarity` | `0.35` | 文本向量最低余弦相似度，范围为 -1 到 1 |
+| `clip_min_similarity` | `0.40` | 以文搜图最低余弦相似度，范围为 -1 到 1 |
 | `embedder_idle_unload_seconds` | `180` | ONNX 会话与 OCR 引擎空闲超时自动释放内存秒数 |
 | `llama_server_bin` | `null` | 本地 `llama-server.exe` 绝对或相对路径 |
 | `llm_model_path` | `null` | 本地 4-bit GGUF 模型路径 |
@@ -89,7 +92,20 @@ Windows 便携版将离线权重和 tokenizer 放在 EXE 同级的 `models/`，�
 
 ---
 
+后台 AI 性能模式可在“设置 → 高级设置与离线 AI 模型”中切换，保存后对后续任务生效。搜索时后台暂缓领取新任务。OCR 跳过长边不超过 48 像素的微型图片，对大图和扫描 PDF 页面按比例缩至长边不超过 1600 像素。原文件和图片向量任务不受影响。微小文字的识别率可能降低。
+
 ## 四、 校验方式
+
+在“设置 → 本地索引与模块运行状态”查看文件文本、正文分段和图片的索引数量。勿扰模式会暂停新任务，已有向量仍可搜索。关闭勿扰后，调度器会在文本向量、图片向量、OCR 和长文档分段之间轮换，跳过空队列。搜索栏下方会提示索引为空或尚未完成的情况。
+
+### 长文档语义搜索
+
+升级后，程序会自动为已建立文本向量的 TXT、Markdown（.md）、PDF、DOCX 和 PPTX 长文档补充分段索引。新文件会在文本向量生成后进入分段队列。索引范围受正文提取上限（默认 20 万字符）和 OCR 结果限制。每段最多 384 个分词单元，相邻段最多重叠 64 个单元，优先在句末换段。进度按段保存，重启后可以继续。
+
+使用语义搜索时，每个文件只列一次。分段命中时，结果行显示段号，预览区显示对应的索引正文。段号由分词窗口决定，与原文页码无对应关系。不同文件的相同正文片段共用向量。文件级向量包含文件名，只有输入一致时才复用。删除最后一个引用后，程序会清理相应的共享片段向量。
+
+
+两个相似度阈值可在退出程序后编辑 `data/config.json` 调整，下次启动生效，无需重建索引。不同模型的分数分布有差异。无关结果过多时可提高对应阈值，遗漏相关文件时可降低。关键词匹配不受这两项设置影响。
 
 1. **查看模块就绪状态**：
    启动后访问 `GET http://127.0.0.1:8765/api/ai/status` 或查看界面底部状态栏：

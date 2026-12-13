@@ -35,6 +35,8 @@ class SearchHit(BaseModel):
     index_state: str
     metadata: dict[str, Any] = Field(default_factory=dict)
     snippet: str = ""
+    passage_number: int | None = None
+    passage_text: str | None = None
     match_sources: list[str] = Field(default_factory=list)
     rrf_score: float = 0.0
     summary: str | None = None
@@ -42,6 +44,7 @@ class SearchHit(BaseModel):
 
 
 class SearchResponse(BaseModel):
+    total_exact: bool = True
     query: str
     mode: Literal["fast", "semantic"] = "fast"
     degraded_reason: str | None = None
@@ -165,6 +168,7 @@ class ConfigResponse(BaseModel):
     theme: Literal["light", "dark"]
     saved_rules: list[dict[str, Any]] = Field(default_factory=list)
     scheduler_enabled: bool
+    scheduler_mode: Literal["eco", "balanced", "fast"]
     scheduler_cpu_threshold_percent: float
     do_not_disturb: bool
     ocr_enabled: bool
@@ -197,6 +201,7 @@ class ConfigUpdateRequest(BaseModel):
     theme: Literal["light", "dark"] | None = None
     saved_rules: list[Rule] | None = None
     scheduler_enabled: bool | None = None
+    scheduler_mode: Literal["eco", "balanced", "fast"] | None = None
     scheduler_cpu_threshold_percent: float | None = Field(default=None, ge=10.0, le=95.0)
     do_not_disturb: bool | None = None
     models_dir: str | None = None

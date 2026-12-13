@@ -2,14 +2,21 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
+import threading
+import time
 import uuid
 from io import BytesIO
 from pathlib import Path
 from typing import Literal
 
+import anyio
+from starlette.concurrency import run_in_threadpool
+
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from PIL import Image, ImageOps
 
+from core.storage import MaintenanceBusy
 from api.schemas import (
     CommonDirItem,
     CommonDirsResponse,
@@ -47,7 +54,7 @@ from api.schemas import (
     WatcherToggleResponse,
 )
 from core.config import CONFIG_LOCK, save_config
-from core.db import utc_now_iso
+from core.db import SearchCancelled, search_cancelled, utc_now_iso
 from core.dedup import DedupProgress, DedupReport, same_file_contents
 from core.parsers import (
     DOCX_EXTENSIONS,
@@ -110,10 +117,11 @@ def _resolve_preview_type(ext: str) -> str:
     return "binary"
 
 
-def _build_ai_status(request: Request) -> dict:
+def _build_ai_status(request: Request, index: dict | None = None) -> dict:
     return {
         "ocr": request.app.state.ocr.status(),
         "embedder": request.app.state.embedder.status(),
+        "semantic": request.app.state.search_engine.semantic_status(index),
         "llm": request.app.state.llm.status(),
         "scheduler": request.app.state.scheduler.status(),
     }
@@ -162,7 +170,7 @@ def cancel_scan_endpoint(request: Request) -> ScanProgress:
 
 
 @router.get("/search", response_model=SearchResponse)
-def search_files(
+async def search_files(
     request: Request,
     q: str = Query(default="", description="Keyword or semantic query (supports Chinese & English)"),
     mode: Literal["fast", "semantic"] = Query(default="fast"),
@@ -174,21 +182,45 @@ def search_files(
     sort_by: Literal["relevance", "mtime", "size", "filename"] = Query(default="relevance"),
     sort_order: Literal["asc", "desc"] = Query(default="desc"),
     limit: int = Query(default=50, ge=1, le=500),
+    defer_total: bool = Query(default=False),
     offset: int = Query(default=0, ge=0),
 ) -> SearchResponse:
     search_engine = request.app.state.search_engine
-    out = search_engine.search(
-        q=q,
-        mode=mode,
-        ext=ext,
-        dir_prefix=dir_prefix,
-        min_size=min_size,
-        max_size=max_size,
-        tag=tag,
-        sort_by=sort_by,
-        sort_order=sort_order,
-        limit=limit,
-        offset=offset,
+    started = time.perf_counter()
+    cancelled = threading.Event()
+
+    async def watch_disconnect():
+        while not cancelled.is_set():
+            if (await request.receive())["type"] == "http.disconnect":
+                cancelled.set()
+
+    def run():
+        with request.app.state.scheduler.foreground_search():
+            return search_engine.search(
+                q=q, mode=mode, ext=ext, dir_prefix=dir_prefix, min_size=min_size,
+                max_size=max_size, tag=tag, sort_by=sort_by, sort_order=sort_order,
+                limit=limit, offset=offset, defer_total=defer_total,
+            )
+
+    token = search_cancelled.set(cancelled)
+    try:
+        async with anyio.create_task_group() as group:
+            group.start_soon(watch_disconnect)
+            try:
+                out = await run_in_threadpool(run)
+            except SearchCancelled:
+                out = None
+            finally:
+                group.cancel_scope.cancel()
+    finally:
+        cancelled.set()
+        search_cancelled.reset(token)
+    if out is None:
+        raise HTTPException(status_code=499, detail="Search cancelled")
+    search_engine.record_search(
+        mode, (time.perf_counter() - started) * 1000, bool(out.degraded_reason),
+        offset=offset, filtered=any(v is not None for v in (tag, ext, dir_prefix, min_size, max_size)),
+        total=out.total,
     )
     hits = [
         SearchHit(
@@ -203,6 +235,8 @@ def search_files(
             index_state=r["index_state"],
             metadata=r.get("metadata", {}),
             snippet=r.get("snippet", ""),
+            passage_number=r.get("passage_number"),
+            passage_text=r.get("passage_text"),
             match_sources=r.get("match_sources", []),
             rrf_score=float(r.get("rrf_score", 0.0)),
             summary=r.get("summary"),
@@ -213,6 +247,7 @@ def search_files(
     return SearchResponse(
         query=q,
         mode=out.mode,
+        total_exact=out.total_exact,
         degraded_reason=out.degraded_reason,
         total=out.total,
         limit=limit,
@@ -510,6 +545,7 @@ def get_config_endpoint(request: Request) -> ConfigResponse:
         theme=config.theme,
         saved_rules=list(config.saved_rules),
         scheduler_enabled=config.scheduler_enabled,
+        scheduler_mode=config.scheduler_mode,
         scheduler_cpu_threshold_percent=config.scheduler_cpu_threshold_percent,
         do_not_disturb=config.do_not_disturb,
         ocr_enabled=config.ocr_enabled,
@@ -629,6 +665,8 @@ def _update_config(request: Request, body: ConfigUpdateRequest) -> ConfigRespons
     # Phase 3 settings
     if body.scheduler_enabled is not None:
         config.scheduler_enabled = body.scheduler_enabled
+    if body.scheduler_mode is not None:
+        config.scheduler_mode = body.scheduler_mode
     if body.scheduler_cpu_threshold_percent is not None:
         config.scheduler_cpu_threshold_percent = body.scheduler_cpu_threshold_percent
     if body.do_not_disturb is not None:
@@ -1071,6 +1109,52 @@ def _purge_quarantine(request: Request, body: QuarantinePurgeRequest | None) -> 
     )
 
 
+@router.get("/diagnostics")
+def performance(request: Request) -> dict:
+    state = request.app.state
+    scan = state.scanner.last_scan_stats
+    return dict(search=state.search_engine.performance(), slow=state.search_engine.slow_queries(),
+                history=state.history, recovery=state.recovery,
+                scan=dict(scanned=scan.scanned, duration_ms=scan.duration_ms,
+                          skipped=scan.skipped_unchanged) if scan else None,
+                processed=state.scheduler.status()["processed_since_start"])
+
+
+@router.post("/diagnostics/{action}")
+def check_indexes(request: Request, action: Literal["check", "repair"]) -> dict:
+    state = request.app.state
+    if state.scanner.is_scanning or state.tx.get_progress().is_running:
+        raise HTTPException(409, "请等待扫描或文件操作完成后再检测。")
+    started = time.perf_counter()
+    try:
+        result = state.db.diagnose(repair=action == "repair")
+    except MaintenanceBusy as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (sqlite3.Error, OSError) as exc:
+        logging.exception("Database diagnostics failed")
+        raise HTTPException(500, "检测或修复未完成，请查看日志并检查数据库和磁盘空间。") from exc
+    return dict(result, duration_ms=round((time.perf_counter() - started) * 1000))
+
+
+@router.get("/storage")
+def get_storage(request: Request) -> dict:
+    return request.app.state.db.storage_stats()
+
+
+@router.post("/storage/{action}")
+def maintain_storage(request: Request, action: Literal["convert", "vacuum"]) -> dict:
+    state = request.app.state
+    if state.scanner.is_scanning or state.tx.get_progress().is_running:
+        raise HTTPException(409, "请等待扫描或文件操作完成后再维护数据库。")
+    try:
+        return state.db.maintain_storage(action)
+    except MaintenanceBusy as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except (sqlite3.Error, OSError) as exc:
+        logging.exception("Database maintenance failed")
+        raise HTTPException(500, "维护未完成，请检查磁盘空间和日志，并刷新空间统计。") from exc
+
+
 @router.get("/status", response_model=StatusResponse)
 def get_status(request: Request) -> StatusResponse:
     config = request.app.state.config
@@ -1079,12 +1163,13 @@ def get_status(request: Request) -> StatusResponse:
     watcher = request.app.state.watcher
 
     last_stats = scanner.last_scan_stats
+    index = db.get_status_stats()
     return StatusResponse(
         offline_only=True,
         db_path=config.resolved_db_path,
         quarantine_dir=config.resolved_quarantine_dir,
         sqlite=db.get_pragmas_info(),
-        index=db.get_status_stats(),
+        index=index,
         scanner={
             "is_scanning": scanner.is_scanning,
             "last_scan_at": scanner.last_scan_at,
@@ -1096,7 +1181,7 @@ def get_status(request: Request) -> StatusResponse:
             "running": watcher.is_running,
             "watched_dirs": watcher.watched_dirs,
         },
-        ai=_build_ai_status(request),
+        ai=_build_ai_status(request, index),
     )
 
 

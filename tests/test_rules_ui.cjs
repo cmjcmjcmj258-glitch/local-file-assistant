@@ -34,7 +34,7 @@ function ruleUi() {
         style: {},
         attrs: {},
         children: [],
-        addEventListener() {},
+        addEventListener(type, fn) { this["on" + type] = fn; },
         focus() {},
         setAttribute(k, v) { this.attrs[k] = v; },
         classList: {
@@ -65,6 +65,7 @@ function ruleUi() {
   const context = vm.createContext({
     document,
     window: {},
+    AbortController,
     URLSearchParams,
     location: { hash: "" },
     sessionStorage: { getItem() { return null; } },
@@ -74,7 +75,7 @@ function ruleUi() {
       apiFetch = (...args) => recordRequest(...args);
       openConfirmModal = (options) => recordConfirmation(options);
       showToast = (msg, type = "info") => recordToast(msg, type);
-      globalThis.ruleUi = { state, renderRules, syncRulesFromVisual, runDryPlan,
+      globalThis.ruleUi = { state, wireSearchInput, manageStorage, checkHealth, refreshPerformance, renderRules, syncRulesFromVisual, runDryPlan,
         renderPlanPreview, setPlanFilter, setPlanCheckboxState, setFilteredPlanSelection, buildPlanFilterModel,
         invalidateRulePreview, executeSelectedPlan, performSearch, loadPreviewForSelected, closePreview,
         togglePreview, openSelectedFile, revealSelectedFile, setSearchMode, selectDedupStrategy,
@@ -85,7 +86,7 @@ function ruleUi() {
         renderRulePlanProgress, renderTxProgressBanner, openAiProgressModal, closeAiProgressModal, renderAiProgressModal,
         translateIndexState, translateBatchStatus, translateLogStatus, renderMarkdownSafe,
         createPresetRule, summarizeSelectedFile, toggleBatchDetail, renderHistoryList, isImeEvent,
-        describeActiveSearchFilters, syncStatusBadge, syncSettingsDirtyVisuals };
+        describeActiveSearchFilters, syncStatusBadge, syncSettingsDirtyVisuals, renderAiStatusBar, toggleDnd, refreshAiStatusOnce };
     })();
   `), Object.assign(context, {
     recordRequest(url, options) {
@@ -105,6 +106,7 @@ function ruleUi() {
   context.ruleUi.state.config = { watch_dirs: ["fixture"] };
   context.ruleUi.state.rules = [{ name: "Fixture", condition: {}, action: { type: "move" } }];
   return {
+    context,
     ...context.ruleUi,
     requests,
     confirmations,
@@ -118,6 +120,49 @@ function ruleUi() {
 function plan(id, op = "move") {
   return { plan_id: id, executable_count: 1, items: [{ seq: 1, will_execute: true, op_type: op }] };
 }
+
+test("IME composition and rapid edits schedule only the committed query", async () => {
+  const ui = ruleUi();
+  const timers = new Map();
+  let seq = 0;
+  ui.context.clearTimeout = id => timers.delete(id);
+  ui.context.setTimeout = fn => { timers.set(++seq, fn); return seq; };
+  ui.wireSearchInput();
+  const input = ui.node("search-input");
+  input.oncompositionstart({});
+  input.value = "yu";
+  input.oninput({ isComposing: true });
+  assert.equal(timers.size, 0);
+  input.value = "预";
+  input.oncompositionend({});
+  input.oninput({});
+  input.value = "预算";
+  input.oninput({});
+  assert.equal(timers.size, 1);
+  const pending = [...timers.values()][0]();
+  assert.equal(ui.requests.length, 1);
+  assert.equal(new URL(ui.requests[0].url, "http://localhost").searchParams.get("q"), "预算");
+  ui.requests[0].resolve({ total: 0, items: [] });
+  await pending;
+});
+
+test("first page paints before count and ignores a superseded count", async () => {
+  const ui = ruleUi();
+  const old = ui.performSearch();
+  assert.match(ui.requests[0].url, /defer_total=true/);
+  ui.requests[0].resolve({ total: 1, total_exact: false, items: [{ id: 1, filename: "first.txt" }] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.state.searchItems[0].id, 1);
+  assert.doesNotMatch(ui.requests[1].url, /defer_total/);
+  ui.node("search-input").value = "next";
+  const fresh = ui.performSearch();
+  assert.equal(ui.requests[1].options.signal.aborted, true);
+  ui.requests[2].resolve({ total: 0, items: [] });
+  await fresh;
+  ui.requests[1].resolve({ total: 999, items: [] });
+  await old;
+  assert.equal(ui.state.searchTotal, 0);
+});
 
 test("the latest search determines the result list", async () => {
   const ui = ruleUi();
@@ -230,11 +275,47 @@ test("setSearchMode notifies user and shows semantic fallback banner when unconf
   const ui = ruleUi();
   ui.state.status = { ai: { embedder: { text_embedder: { state: "unconfigured" }, clip_embedder: { state: "unconfigured" } } } };
   const searching = ui.setSearchMode("semantic");
-  assert.equal(ui.toasts[0].type, "warn");
-  assert.match(ui.toasts[0].msg, /智能语义搜索/);
   ui.requests[0].resolve({ total: 0, items: [], degraded_reason: "no_model" });
   await searching;
+  assert.equal(ui.toasts[0].type, "warn");
+  assert.match(ui.toasts[0].msg, /智能语义搜索/);
   assert.equal(ui.nodes.get("search-mode-banner").classList.contains("hidden"), false);
+});
+
+test("semantic banner follows empty, paused and ready indexes even with an empty query", async () => {
+  const ui = ruleUi();
+  const status = { ai: { semantic: { has_text: false, has_image: false, notice: "勿扰模式已暂停语义索引", text_embeddings: 0, image_embeddings: 0 } } };
+  ui.renderAiStatusBar(status);
+  const searching = ui.setSearchMode("semantic");
+  ui.requests[0].resolve({ total: 0, items: [], degraded_reason: status.ai.semantic.notice });
+  await searching;
+  assert.match(ui.node("search-mode-banner").innerHTML, /勿扰/);
+  assert.equal(ui.toasts[0].type, "warn");
+  Object.assign(status.ai.semantic, { has_text: true, notice: null, text_embeddings: 1 });
+  ui.renderAiStatusBar(status);
+  ui.requests[1].resolve({ total: 0, items: [], degraded_reason: null });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.node("search-mode-banner").classList.contains("hidden"), true);
+  status.ai.semantic.text_embeddings++;
+  ui.renderAiStatusBar(status);
+  assert.equal(ui.requests.length, 2);
+  assert.match(ui.node("settings-vector-counts").textContent, /文本 2/);
+});
+
+test("DND updates immediately and ignores a late status poll", async () => {
+  const ui = ruleUi();
+  const poll = ui.refreshAiStatusOnce();
+  const toggle = ui.toggleDnd();
+  assert.equal(ui.requests[1].url, "/api/ai/dnd");
+  ui.requests[1].resolve({ do_not_disturb: true, scheduler: { do_not_disturb: true } });
+  await toggle;
+  assert.equal(ui.node("setting-dnd").checked, true);
+  assert.equal(ui.node("dnd-toggle-btn").textContent, "勿扰: 开");
+  ui.requests[0].resolve({ scheduler: { do_not_disturb: false } });
+  await poll;
+  assert.equal(ui.node("dnd-toggle-btn").textContent, "勿扰: 开");
+  assert.equal(ui.requests[2].url, "/api/ai/status");
+  ui.requests[2].resolve({ scheduler: { do_not_disturb: true } });
 });
 
 test("dedup helpers and loadHistory announce give feedback", async () => {
@@ -1209,6 +1290,18 @@ test("empty search explains active filters, missing preview disables actions, an
   assert.equal(ui.node("preview-reveal-btn").disabled, false);
 });
 
+test("replacement searches abort the previous fetch", async () => {
+  const ui = ruleUi();
+  const old = ui.performSearch();
+  const fresh = ui.performSearch();
+  assert.equal(ui.requests[0].options.signal.aborted, true);
+  assert.equal(ui.requests[1].options.signal.aborted, false);
+  ui.requests[0].reject(new Error("aborted"));
+  ui.requests[1].resolve({total: 0, items: []});
+  await Promise.all([old, fresh]);
+  assert.equal(ui.state.searchPending, false);
+});
+
 test("pagination cannot replace a pending first page", async () => {
   const ui = ruleUi();
   const first = ui.performSearch();
@@ -1261,4 +1354,72 @@ test("KiB fields represent exact byte thresholds", () => {
     const match = html.match(new RegExp('data-rule-' + field + '-kb="0" value="([^"]*)"'));
     assert.equal(Number(match[1]) * 1024, bytes);
   }
+});
+
+test("semantic preview shows an escaped passage beyond the initial excerpt", async () => {
+  const ui = ruleUi();
+  ui.state.searchItems = [{ id: 1, filename: "a.txt", passage_number: 25, passage_text: "<img>条款" }];
+  ui.state.selectedIndex = 0;
+  const preview = ui.loadPreviewForSelected();
+  ui.requests[0].resolve({ id: 1, filename: "a.txt", content_excerpt: "正文" });
+  await preview;
+  const html = ui.node("preview-content").innerHTML;
+  assert.match(html, /第 25 段/);
+  assert.match(html, /&lt;img&gt;条款/);
+  assert.doesNotMatch(html, /<img>条款/);
+});
+
+test("storage shows details, rejects duplicate jobs, and waits for confirmation", async () => {
+  const ui = ruleUi();
+  const stats = { database_bytes: 4096, free_bytes: 1024, legacy_files: 7, compact_files: 3 };
+  const job = ui.manageStorage("convert");
+  await ui.manageStorage("vacuum");
+  assert.equal(ui.requests.length, 1);
+  assert.equal(ui.node("storage-vacuum").disabled, true);
+  ui.requests[0].resolve(stats);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(ui.confirmations[0].options.message, /7 份/);
+  assert.match(ui.node("storage-details").innerHTML, /紧凑全文索引块/);
+  ui.confirmations[0].resolve(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.requests[1].url, "/api/storage/convert");
+  assert.equal(ui.requests[1].options.method, "POST");
+  ui.requests[1].resolve({ before: stats, after: { ...stats, legacy_files: 0 }, converted: 7 });
+  await job;
+  assert.match(ui.node("storage-message").textContent, /已转换 7/);
+  assert.equal(ui.node("storage-vacuum").disabled, false);
+  const cancelled = ui.manageStorage("vacuum");
+  ui.requests[2].resolve(stats);
+  await new Promise(resolve => setImmediate(resolve));
+  ui.confirmations[1].resolve(false);
+  await cancelled;
+  assert.equal(ui.requests.length, 3);
+});
+
+test("diagnostics separates performance from checks and confirms repair", async () => {
+  const ui = ruleUi();
+  const refresh = ui.refreshPerformance();
+  ui.requests[0].resolve({ search: { fast: { count: 1, mean_ms: 8, p95_ms: 8 }, semantic: { count: 0 } }, processed: 3 });
+  await refresh;
+  assert.match(ui.node("performance-details").innerHTML, /P95 8 ms/);
+  const check = ui.checkHealth(false);
+  const issues = { missing: 1, passages: 0 };
+  ui.requests[1].resolve({ healthy: false, issues, duration_ms: 7 });
+  await check;
+  assert.match(ui.node("health-message").textContent, /缺少全文记录 1/);
+  const repair = ui.checkHealth(true);
+  assert.equal(ui.requests.length, 2);
+  ui.confirmations[0].resolve(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(ui.requests[2].url, "/api/diagnostics/repair");
+  ui.requests[2].resolve({ healthy: true, repaired: issues, issues: { passages: 0 }, rescan: 1 });
+  await repair;
+  assert.match(ui.node("health-message").textContent, /复检.*重新扫描/);
+});
+
+test("startup scan identifies journal synchronization", () => {
+  const ui = ruleUi();
+  ui.renderScanProgress({ source: "startup", journal_roots: 1, full_roots: 0,
+    phase: "completed", processed_files: 2, total_files: 2 });
+  assert.match(ui.node("scan-progress-label").textContent, /USN 增量同步.*2/);
 });

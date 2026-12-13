@@ -621,7 +621,8 @@ def test_semantic_search_has_complete_keyword_pages_and_filters_vectors_first(en
         db.upsert_text_embedding(file_id, np.array([1.0] + [0.0] * 511, dtype=np.float32))
     target_id = db.upsert_file(path=str(inside / 'only_target.txt'), size=1, mtime_ns=9999,
                                ctime_ns=None, metadata={}, index_state='indexed', content='')
-    db.upsert_text_embedding(target_id, np.array([0.0, 1.0] + [0.0] * 510, dtype=np.float32))
+    # Less similar than all 260 out-of-scope hits, but above the semantic cutoff.
+    db.upsert_text_embedding(target_id, np.array([0.6, 0.8] + [0.0] * 510, dtype=np.float32))
     filtered = engine.search(
         q='unrelated semantic words', mode='semantic', dir_prefix=str(inside), limit=10,
     )

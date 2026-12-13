@@ -7,8 +7,6 @@ import xml.etree.ElementTree as ET
 import zipfile
 from typing import Any
 
-import docx
-import pymupdf
 from PIL import Image
 from pydantic import BaseModel, Field
 
@@ -108,9 +106,12 @@ def _parse_text(os_path: str, max_chars: int) -> ParseResult:
 
 
 def _parse_pdf(os_path: str, max_chars: int) -> ParseResult:
+    import pymupdf
+
     chunks: list[str] = []
     total_len = 0
     truncated = False
+
     with pymupdf.open(os_path) as doc:
         page_count = len(doc)
         if getattr(doc, "needs_pass", False):
@@ -291,6 +292,8 @@ def _parse_docx(os_path: str, max_chars: int) -> ParseResult:
             entries = archive.infolist()
             if len(entries) > 2000 or sum(item.file_size for item in entries) > 64 * 1024 * 1024:
                 raise ValueError("DOCX exceeds the extraction budget")
+        import docx
+
         document = docx.Document(f)
 
     parts: list[str] = []
